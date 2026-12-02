@@ -1,4 +1,4 @@
-package Dotfiletracker::OverlayState;
+package Envmaker::OverlayState;
 use strict;
 use warnings;
 use Cwd qw(abs_path);
@@ -9,13 +9,15 @@ use File::Spec;
 use File::Temp qw(tempfile);
 use IO::Handle;
 use POSIX ();
-use Dotfiletracker::TargetGuard;
+use Envmaker::TargetGuard;
 
-sub fail { Dotfiletracker::TargetGuard::fail($_[0]); }
-sub b { Dotfiletracker::TargetGuard::bytes($_[0]); }
-sub u { Dotfiletracker::TargetGuard::text($_[0]); }
-sub json { Dotfiletracker::TargetGuard::json(); }
-sub read_json { Dotfiletracker::TargetGuard::read_json($_[0]); }
+my $uuid_pattern = qr/[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}/i;
+
+sub fail { Envmaker::TargetGuard::fail($_[0]); }
+sub b { Envmaker::TargetGuard::bytes($_[0]); }
+sub u { Envmaker::TargetGuard::text($_[0]); }
+sub json { Envmaker::TargetGuard::json(); }
+sub read_json { Envmaker::TargetGuard::read_json($_[0]); }
 sub exists_entry { return -e $_[0] || -l $_[0]; }
 sub within { return $_[0] eq $_[1] || index($_[0], "$_[1]/") == 0; }
 sub normalized {
@@ -53,7 +55,11 @@ sub new {
     my $mode = $args{mode} || 'stack';
     $mode =~ /^(?:stack|inspect|recovery)$/ or fail('Invalid lifecycle guard role');
     my $self = bless { mode => $mode, runtime => $args{runtime}, source_roots => $args{source_roots}, verbose => $args{verbose},
+        legacy_names => $args{legacy_names} ? 1 : 0,
         inject => $args{inject} || sub {} }, $class;
+    if ($args{guard}) {
+        @{$self}{qw(guard home state)} = ($args{guard}, $args{guard}{home}, $args{guard}{state});
+    }
     return $self;
 }
 sub _begin {
@@ -74,7 +80,7 @@ sub _begin {
             within($home, $root) and fail('Home target/lock namespace overlaps a registered source');
         }
     }
-    my $guard = Dotfiletracker::TargetGuard->for_entry(mode => $self->{mode});
+    my $guard = Envmaker::TargetGuard->for_entry(mode => $self->{mode}, legacy_names => $self->{legacy_names});
     @{$self}{qw(guard home state)} = ($guard, $guard->{home}, $guard->{state});
 }
 sub _prepare_state {
@@ -133,6 +139,86 @@ sub _home_text {
         or fail('Recorded home link text/generation location mismatch');
     return $calculated;
 }
+sub _filesystem_context {
+    return {} unless $^O eq 'linux';
+    open my $boot, '<', '/proc/sys/kernel/random/boot_id' or return {};
+    my $boot_id = <$boot>;
+    close $boot;
+    return {} unless defined $boot_id && $boot_id =~ /\A($uuid_pattern)\n?\z/;
+    $boot_id = lc $1;
+
+    # Match the filesystem's st_dev to the block device's st_rdev. Filesystems
+    # without an unambiguous block UUID keep the device/inode check.
+    my $directory = '/dev/disk/by-uuid';
+    opendir my $dir, $directory or return {};
+    my %devices;
+    for my $uuid (readdir $dir) {
+        next unless $uuid =~ /\A$uuid_pattern\z/;
+        my @device = stat "$directory/$uuid";
+        next unless @device && S_ISBLK($device[2]);
+        my $number = $device[6];
+        my $name = lc $uuid;
+        $devices{$number} = exists $devices{$number} && $devices{$number} ne $name ? '' : $name;
+    }
+    closedir $dir;
+    return { boot_id => $boot_id, devices => \%devices };
+}
+sub _context {
+    my ($self) = @_;
+    return $self->{filesystem_context} ||= _filesystem_context();
+}
+sub _recorded_parents {
+    my ($record, $field) = @_;
+    my $parents = $record->{$field} || {};
+    my $context = $record->{"${field}_filesystem"};
+    if (defined $context) {
+        ref($context) eq 'HASH' && defined $context->{boot_id} && $context->{boot_id} =~ /\A$uuid_pattern\z/ &&
+            ref($context->{devices}) eq 'HASH' or fail('Invalid recorded ancestor filesystem context');
+    }
+    my %recorded;
+    for my $path (keys %$parents) {
+        my $identity = $parents->{$path};
+        my ($device, $inode) = $identity =~ /\A([0-9]+):([0-9]+)\z/;
+        defined $device or fail('Invalid recorded ancestor device/inode identity');
+        my $uuid = $context && $context->{devices}{$device};
+        $recorded{$path} = [$device, $inode];
+        if (defined $uuid) {
+            $uuid =~ /\A$uuid_pattern\z/ or fail('Invalid recorded ancestor filesystem UUID');
+            push @{$recorded{$path}}, lc($uuid), lc($context->{boot_id});
+        }
+    }
+    return \%recorded;
+}
+sub _remember_parents {
+    my ($self, $record, $field, $parents) = @_;
+    $record->{$field} = $parents;
+    my $context = $self->_context;
+    my %devices;
+    for my $identity (values %$parents) {
+        my ($device) = split /:/, $identity;
+        my $uuid = ($context->{devices} || {})->{$device};
+        $devices{$device} = $uuid if $uuid;
+    }
+    delete $record->{"${field}_filesystem"};
+    $record->{"${field}_filesystem"} = { boot_id => $context->{boot_id}, devices => \%devices } if %devices;
+}
+sub _same_parent {
+    my ($self, $path, $prior, $device, $inode) = @_;
+    my ($old_device, $old_inode, $old_uuid, $old_boot) = @$prior;
+    return 0 unless $old_inode eq $inode;
+    my $context = $self->_context;
+    my $uuid = ($context->{devices} || {})->{$device};
+    if (defined $old_uuid) {
+        return $uuid && $old_uuid eq $uuid &&
+            ($old_device eq $device || $old_boot ne $context->{boot_id});
+    }
+    return 1 if $old_device eq $device;
+
+    my $rebind = $self->{rebind};
+    return 0 unless $rebind && $old_device eq $rebind->{device} && $uuid && $uuid eq $rebind->{uuid};
+    $rebind->{matched}{$path} = 1;
+    return 1;
+}
 sub _parents {
     my ($self, $target, $expected) = @_;
     my %found;
@@ -150,12 +236,12 @@ sub _parents {
             last;
         }
         my @stat = lstat $path;
-        S_ISDIR($stat[2]) or fail("Target ancestor is not a real directory: $path");
-        my $identity = "$stat[0]:$stat[1]";
+        @stat && S_ISDIR($stat[2]) or fail("Target ancestor is not a real directory: $path");
         if ($expected && exists $expected->{u($relative)}) {
-            $expected->{u($relative)} eq $identity or fail("Managed target ancestor was replaced: $path");
+            $self->_same_parent($relative, $expected->{u($relative)}, @stat[0, 1])
+                or fail("Managed target ancestor was replaced: $path");
         }
-        $found{u($relative)} = $identity;
+        $found{u($relative)} = "$stat[0]:$stat[1]";
     }
     return \%found;
 }
@@ -219,17 +305,18 @@ sub _check_targets {
     # Older receipts can include directories from targets removed by the
     # preceding operation. Only active ancestors constrain the next operation.
     my $old_parents = _manifest_parents($old_manifest);
-    my $old_identities = $old->{ancestors} || {};
+    my $old_identities = _recorded_parents($old, 'ancestors');
     my %expected = (map({ $_ => $old_identities->{$_} } grep { $old_parents->{$_} } keys %$old_identities),
-        %{$self->{pending}{parents_before} || {}});
+        %{_recorded_parents($self->{pending} || {}, 'parents_before')});
     for my $name (sort keys %{{ %old_entries, %new_entries }}) {
         my $target = normalized($name);
         my $found = $self->_parents($target, \%expected);
         @parents{keys %$found} = values %$found;
         my $path = "$self->{home}/$target";
-        $target !~ /^\.dotfiletracker-/ or fail('Target uses reserved lock/ownership namespace');
-        my @protected = ($self->{state}, "$self->{home}/.dotfiletracker-lock", "$self->{home}/.dotfiletracker-owner.json",
-            Dotfiletracker::TargetGuard::canonical_future(($ENV{XDG_CONFIG_HOME} || "$ENV{HOME}/.config") . '/dotfiletracker'));
+        $target !~ /^\.(?:envmaker|dotfiletracker)-/ or fail('Target uses reserved lock/ownership namespace');
+        my @protected = ($self->{state}, "$self->{home}/.envmaker-lock", "$self->{home}/.envmaker-owner.json",
+            "$self->{home}/.dotfiletracker-lock", "$self->{home}/.dotfiletracker-owner.json",
+            Envmaker::TargetGuard::canonical_future(($ENV{XDG_CONFIG_HOME} || "$ENV{HOME}/.config") . '/envmaker'));
         push @protected, map { b($_->{root}) } @{$new_manifest->{sources} || []};
         push @protected, map { b($_->{root}) } @{$old_manifest->{sources} || []};
         for my $protected (@protected) {
@@ -371,7 +458,7 @@ sub _verify {
     }
     my $verified = $self->_check_targets($old, $new, $old_manifest, $new_manifest, 1);
     my $owned = _manifest_parents($new_manifest);
-    $new->{ancestors} = { map { $_ => $verified->{$_} } grep { $owned->{$_} } keys %$verified };
+    $self->_remember_parents($new, 'ancestors', { map { $_ => $verified->{$_} } grep { $owned->{$_} } keys %$verified });
 }
 sub _publish {
     my ($self, $receipt, $keep_lock) = @_;
@@ -397,7 +484,7 @@ sub _hooks {
             my $hook = "$directory/$name";
             next unless -f $hook && -x $hook;
             local $ENV{DOTFILES_DIR} = b($source->{root});
-            local $ENV{DOTFILETRACKER_SOURCE_ID} = b($source->{id});
+            local $ENV{ENVMAKER_SOURCE_ID} = b($source->{id});
             # Keep hook output off the command's JSON stdout, and keep the
             # target lock held until all synchronous hooks have returned.
             my $pid = fork();
@@ -423,36 +510,43 @@ sub apply {
     my $parents = $self->_check_targets($old, {}, $old_manifest, $plan, 0);
     my $signature = sub { [map { { target => $_->{target}, owner => $_->{owner} } } @{$_[0]}] };
     if (json()->encode($signature->($old_manifest->{targets})) eq json()->encode($signature->($plan->{targets}))) {
+        my $recorded = json()->encode($old);
         my $valid = eval { $self->_verify($old, $old, $old_manifest, $old_manifest); 1 };
-        if ($valid) { $self->_hooks($plan, $command); $self->{guard}->finish; return { noop => 1, generation => $old->{generation} }; }
+        if ($valid) {
+            write_json("$self->{state}/applied.json", $old) if $recorded ne json()->encode($old);
+            $self->_hooks($plan, $command);
+            $self->{guard}->finish;
+            return { noop => 1, generation => $old->{generation} };
+        }
     }
     return $self->_start($old, $old_manifest, $plan, $parents, $command);
 }
 sub delete_applied {
-    my ($self) = @_;
+    my ($self, $keep_lock) = @_;
     $self->_begin('stack');
     my $old = read_json("$self->{state}/applied.json") || $self->_receipt(undef, undef);
     my $old_manifest = $self->_manifest($old);
     if (!$old->{generation}) {
         $self->{guard}->published(undef) if $self->{guard}{record}{owner_state};
-        $self->{guard}->finish;
+        $self->{guard}->finish unless $keep_lock;
         return { noop => 1, generation => undef };
     }
     $self->_generation_entries($old, $old_manifest);
     my $empty = { targets => [], sources => [] };
     my $parents = $self->_check_targets($old, {}, $old_manifest, $empty, 0);
-    return $self->_start($old, $old_manifest, $empty, $parents);
+    return $self->_start($old, $old_manifest, $empty, $parents, undef, $keep_lock);
 }
 sub _start {
-    my ($self, $old, $old_manifest, $plan, $parents, $command) = @_;
+    my ($self, $old, $old_manifest, $plan, $parents, $command, $keep_lock) = @_;
     my $id = identifier();
     my $new = $self->_receipt(@{$plan->{targets}} ? 'generation_' . identifier() : undef, undef);
     $self->_prepare_state;
     secure_directory("$self->{state}/operations/$id");
     $self->{pending} = { schema_version => 1, id => $id, pid => $$, started => time,
         target_root => u($self->{home}), state_dir => u($self->{state}), old => $old, new => $new,
-        plan => $plan, parents_before => $parents, runs => [], phase => 'building', last_completed => 'validated',
+        plan => $plan, runs => [], phase => 'building', last_completed => 'validated',
         ($self->{migration} ? (migration => $self->{migration}) : ()) };
+    $self->_remember_parents($self->{pending}, 'parents_before', $parents);
     # Durable intent precedes the ownership claim; the marker names this record
     # so a crash before pending.json publication still has a recovery inventory.
     write_json("$self->{state}/operations/$id/intent.json", $self->{pending});
@@ -479,7 +573,7 @@ sub _start {
     $self->_journal('verified');
     $self->_publish($new, 1);
     $self->_hooks($plan, $command);
-    $self->{guard}->finish;
+    $self->{guard}->finish unless $keep_lock;
     return { generation => $new->{generation}, operation => $id };
 }
 sub preview {
@@ -511,11 +605,12 @@ sub inspect_applied {
     $self->_begin('inspect');
     my $receipt = read_json("$self->{state}/applied.json") || $self->_receipt(undef, undef);
     my $manifest = $self->_manifest($receipt);
+    my $ancestors = _recorded_parents($receipt, 'ancestors');
     my @entries;
     for my $entry (@{$manifest->{targets}}) {
         my $target = normalized($entry->{target});
         my $owned = eval {
-            $self->_parents($target, $receipt->{ancestors});
+            $self->_parents($target, $ancestors);
             my $path = "$self->{home}/$target";
             -l $path && readlink($path) eq $self->_home_text($receipt, $target);
         };
@@ -533,12 +628,13 @@ sub writer_guard {
     my $manifest = $self->_manifest($old);
     $self->_generation_entries($old, $manifest);
     $self->_check_targets($old, {}, $manifest, { targets => [], sources => [] }, 0);
-    my @protected = ($self->{state}, "$self->{home}/.dotfiletracker-lock", "$self->{home}/.dotfiletracker-owner.json",
-        Dotfiletracker::TargetGuard::canonical_future(($ENV{XDG_CONFIG_HOME} || "$ENV{HOME}/.config") . '/dotfiletracker'),
+    my @protected = ($self->{state}, "$self->{home}/.envmaker-lock", "$self->{home}/.envmaker-owner.json",
+        "$self->{home}/.dotfiletracker-lock", "$self->{home}/.dotfiletracker-owner.json",
+        Envmaker::TargetGuard::canonical_future(($ENV{XDG_CONFIG_HOME} || "$ENV{HOME}/.config") . '/envmaker'),
         map { "$self->{home}/" . normalized($_->{target}) } @{$manifest->{targets}});
     for my $path (@{$paths || []}) {
         my $absolute = File::Spec->rel2abs($path);
-        my $literal = Dotfiletracker::TargetGuard::canonical_future(dirname($absolute)) . '/' . File::Basename::basename($absolute);
+        my $literal = Envmaker::TargetGuard::canonical_future(dirname($absolute)) . '/' . File::Basename::basename($absolute);
         my @locations = ($literal);
         push @locations, abs_path($absolute) if -l $absolute && defined abs_path($absolute);
         for my $location (@locations) {
@@ -646,9 +742,10 @@ sub migrate {
 sub _remove_legacy {
     my ($self) = @_;
     $self->_journal('migration-unlinking');
+    my $parents = _recorded_parents($self->{pending}, 'parents_before');
     for my $name (sort keys %{$self->{migration}{links}}) {
         my $path = "$self->{home}/" . normalized($name);
-        $self->_parents(normalized($name), $self->{pending}{parents_before});
+        $self->_parents(normalized($name), $parents);
         next unless exists_entry($path);
         -l $path && readlink($path) eq b($self->{migration}{links}{$name}{text})
             or fail("Migration link was replaced: $path");
@@ -659,11 +756,12 @@ sub _remove_legacy {
 }
 sub _restore_legacy {
     my ($self) = @_;
+    my $parents = _recorded_parents($self->{pending}, 'parents_before');
     for my $name (sort keys %{$self->{migration}{links}}) {
         my $target = normalized($name);
         my $path = "$self->{home}/$target";
         my $record = $self->{migration}{links}{$name};
-        $self->_parents($target, $self->{pending}{parents_before});
+        $self->_parents($target, $parents);
         if (exists_entry($path)) {
             next if -l $path && readlink($path) eq b($record->{text});
             # Stow only leaves real directories here when unfolding a legacy
@@ -692,13 +790,45 @@ sub _restore_legacy {
 sub _remove_legacy_present {
     my ($self) = @_;
     $self->_journal('migration-reconciling');
+    my $parents = _recorded_parents($self->{pending}, 'parents_before');
     for my $name (sort keys %{$self->{migration}{links}}) {
         my $path = "$self->{home}/" . normalized($name);
-        $self->_parents(normalized($name), $self->{pending}{parents_before});
+        $self->_parents(normalized($name), $parents);
         if (-l $path && readlink($path) eq b($self->{migration}{links}{$name}{text})) {
             unlink($path) or fail("Cannot remove recorded legacy link: $path");
         }
     }
+}
+sub rebind_device {
+    my ($self, $device, $uuid, $preview) = @_;
+    $device =~ /\A[0-9]+\z/ && $uuid =~ /\A$uuid_pattern\z/
+        or fail('Rebinding requires the recorded decimal device number and the verified filesystem UUID');
+    $self->_begin($preview ? 'inspect' : 'recovery');
+    !$self->{guard}{record}{intent} && !read_json("$self->{state}/pending.json")
+        or fail('Unfinished stack operation; recover it before rebinding an applied receipt');
+    my $receipt_path = "$self->{state}/applied.json";
+    my $receipt = read_json($receipt_path);
+    $receipt && $receipt->{generation} or fail('No applied generation to rebind');
+    my $manifest = $self->_manifest($receipt);
+    $self->_generation_entries($receipt, $manifest);
+    local $self->{rebind} = { device => $device, uuid => lc($uuid), matched => {} };
+    my %updated = %$receipt;
+    $updated{links} = { %{$receipt->{links}} };
+    $self->_verify($receipt, \%updated, $manifest, $manifest);
+    my $changed = scalar keys %{$self->{rebind}{matched}};
+    my $result = { rebound => $changed, generation => $receipt->{generation} };
+    if (!$preview) {
+        if ($changed) {
+            $self->_prepare_state;
+            my $operation = "$self->{state}/operations/" . identifier();
+            secure_directory($operation);
+            $result->{previous_receipt} = u("$operation/previous-applied.json");
+            write_json(b($result->{previous_receipt}), $receipt);
+            write_json($receipt_path, \%updated);
+        }
+        $self->{guard}->finish;
+    }
+    return $result;
 }
 sub recover {
     my ($self, $action) = @_;

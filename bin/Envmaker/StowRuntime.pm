@@ -1,4 +1,4 @@
-package Dotfiletracker::StowRuntime;
+package Envmaker::StowRuntime;
 use strict;
 use warnings;
 use Cwd qw(abs_path);
@@ -9,7 +9,7 @@ sub load_stow {
     my ($executable, $expected_version) = @_;
     $executable = abs_path($executable) or die "Cannot resolve Stow executable\n";
     {
-        package Dotfiletracker::InstalledStow;
+        package Envmaker::InstalledStow;
         # Installed Stow guards main() with caller(). Loading its CLI imports
         # precisely its own module setup, including relocatable installations.
         local $0 = $executable;

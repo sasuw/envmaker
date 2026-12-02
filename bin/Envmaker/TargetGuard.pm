@@ -1,4 +1,4 @@
-package Dotfiletracker::TargetGuard;
+package Envmaker::TargetGuard;
 use strict;
 use warnings;
 use Cwd qw(abs_path);
@@ -11,7 +11,7 @@ use IO::Handle;
 use JSON::PP;
 use POSIX ();
 
-sub fail { die "dotfiletracker: $_[0]\n"; }
+sub fail { die "envmaker: $_[0]\n"; }
 sub bytes { return encode('UTF-8', $_[0]); }
 sub text { my $copy = $_[0]; return decode('UTF-8', $copy, FB_CROAK); }
 sub json { return JSON::PP->new->utf8->canonical; }
@@ -49,7 +49,28 @@ sub canonical_future {
     return $base;
 }
 sub state_path {
-    return canonical_future(($ENV{XDG_STATE_HOME} || "$ENV{HOME}/.local/state") . '/dotfiletracker');
+    my ($legacy) = @_;
+    return canonical_future(($ENV{XDG_STATE_HOME} || "$ENV{HOME}/.local/state") . ($legacy ? '/dotfiletracker' : '/envmaker'));
+}
+sub legacy_paths {
+    my ($home) = @_;
+    my $config_home = $ENV{XDG_CONFIG_HOME} || "$ENV{HOME}/.config";
+    my $state_home = $ENV{XDG_STATE_HOME} || "$ENV{HOME}/.local/state";
+    return (
+        config => "$config_home/dotfiletracker/config",
+        state => "$state_home/dotfiletracker",
+        lock => "$home/.dotfiletracker-lock",
+        owner => "$home/.dotfiletracker-owner.json",
+    );
+}
+sub existing_legacy_paths {
+    my ($home) = @_;
+    my %paths = legacy_paths($home);
+    my @found;
+    for my $key (qw(config state lock owner)) {
+        push @found, $paths{$key} if -e $paths{$key} || -l $paths{$key};
+    }
+    return @found;
 }
 sub for_entry {
     my ($class, %args) = @_;
@@ -92,8 +113,20 @@ sub new {
     my ($class, %args) = @_;
     my $home = abs_path($ENV{HOME});
     defined $home && -d $home or fail('HOME must resolve to an existing directory');
-    my $self = bless { home => $home, state => state_path(), path => "$home/.dotfiletracker-lock",
-        owner_path => "$home/.dotfiletracker-owner.json" }, $class;
+    my $legacy = $args{legacy_names} ? 1 : 0;
+    if (!$legacy) {
+        my @existing = existing_legacy_paths($home);
+        if (@existing) {
+            fail('Legacy dotfiletracker paths exist (' . join(', ', @existing) . '); run envmaker.sh migrate-names first');
+        }
+    }
+    my $self = bless {
+        home => $home,
+        legacy_names => $legacy,
+        state => state_path($legacy),
+        path => "$home/" . ($legacy ? '.dotfiletracker-lock' : '.envmaker-lock'),
+        owner_path => "$home/" . ($legacy ? '.dotfiletracker-owner.json' : '.envmaker-owner.json'),
+    }, $class;
     my $mode = $args{mode} || 'stack';
     my $readonly = $mode eq 'legacy-preview' || $mode eq 'inspect';
     if ($args{inherit}) {
@@ -145,11 +178,37 @@ sub new {
 sub _save {
     my ($self) = @_;
     !-l $self->{owner_path} or fail('Ownership record is a symlink');
-    my ($fh, $temporary) = tempfile('.dotfiletracker-owner.XXXXXX', DIR => $self->{home}, UNLINK => 0);
+    my $template = $self->{legacy_names} ? '.dotfiletracker-owner.XXXXXX' : '.envmaker-owner.XXXXXX';
+    my ($fh, $temporary) = tempfile($template, DIR => $self->{home}, UNLINK => 0);
     print {$fh} json()->encode($self->{record}), "\n" or fail('Cannot write target ownership record');
     $fh->flush && $fh->sync or fail('Cannot sync target ownership record');
     close $fh or fail('Cannot close target ownership record');
     rename $temporary, $self->{owner_path} or fail('Cannot publish target ownership record');
+}
+sub clear_owner_state {
+    my ($self) = @_;
+    return unless $self->{fh};
+    $self->{record}{owner_state} = undef;
+    $self->{record}{protected} = 0;
+    $self->{record}{intent} = undef;
+    $self->_save;
+}
+sub remove_for_migration {
+    my ($self) = @_;
+    return unless $self->{fh};
+    $self->{legacy_names} or fail('remove_for_migration is restricted to legacy metadata');
+    my @actual = stat $self->{fh};
+    my @named = lstat $self->{path};
+    @named && S_ISREG($named[2]) && $named[0] == $actual[0] && $named[1] == $actual[1]
+        or fail('Legacy target lock changed before removal');
+    if (-e $self->{owner_path} || -l $self->{owner_path}) {
+        !-l $self->{owner_path} && -f $self->{owner_path}
+            or fail('Legacy ownership record is not a regular file');
+        unlink $self->{owner_path} or fail("Cannot remove legacy ownership record $self->{owner_path}: $!");
+    }
+    unlink $self->{path} or fail("Cannot remove legacy target lock $self->{path}: $!");
+    close $self->{fh};
+    delete $self->{fh};
 }
 sub claim {
     my ($self, $intent) = @_;

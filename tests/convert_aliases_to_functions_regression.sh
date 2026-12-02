@@ -44,13 +44,13 @@ new_test_environment() {
     local test_dir="${TEST_ROOT}/${name}"
 
     mkdir -p \
-        "${test_dir}/home/.config/dotfiletracker" \
+        "${test_dir}/home/.config/envmaker" \
         "${test_dir}/home/dotfiles/parts/shell" \
         "${test_dir}/home/dotfiles/docs" \
         "${test_dir}/home/dotfiles/parts/application/ranger"
     # shellcheck disable=SC2016
     printf '%s\n' 'dotfiles_dir="$HOME/dotfiles"' \
-        >"${test_dir}/home/.config/dotfiletracker/config"
+        >"${test_dir}/home/.config/envmaker/config"
     printf '%s\n' "$test_dir"
 }
 

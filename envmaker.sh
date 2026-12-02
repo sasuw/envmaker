@@ -22,8 +22,8 @@ usage() {
 Usage: ./envmaker.sh [--debug|-d] [--verbose|-v] [--dry-run|-n] [--yes|-y|--batch|-b] [--dotfiles-dir PATH | --source ID=PATH ...] <function> [args...]
 
 Dotfiles directory:
-  Read from $XDG_CONFIG_HOME/dotfiletracker/config, or
-  ~/.config/dotfiletracker/config when XDG_CONFIG_HOME is not set.
+  Read from $XDG_CONFIG_HOME/envmaker/config, or
+  ~/.config/envmaker/config when XDG_CONFIG_HOME is not set.
   The config may contain dotfiles_dir=/path/to/dotfiles, or just the path.
   If no config file exists, pass --dotfiles-dir PATH.
   init PATH does not read this config or require --dotfiles-dir.
@@ -48,7 +48,10 @@ Functions:
   execstow stow|restow|delete
   del
   migrate --from SOURCE_ID   Migrate exact direct/folded links; preview with -n
+  migrate-names             Migrate legacy dotfiletracker config, state, and locks to envmaker
   recover inspect|resume|restore  Recover a recorded pending operation
+  recover rebind-device OLD_DEVICE FILESYSTEM_UUID
+                            Refresh a legacy receipt after device renumbering; preview with -n
   ls
 EOF
 }
@@ -77,7 +80,8 @@ init_repo() {
         fi
     done
 
-    destination=$(expand_home_path "$1")
+    set_expanded_home_path "$1"
+    destination=$expanded_home_path
     # Prefix relative paths so utility arguments cannot be interpreted as options.
     [[ "$destination" == /* ]] || destination="$PWD/$destination"
     if [[ -L "$destination" || ( -e "$destination" && ! -d "$destination" ) ]]; then
@@ -130,27 +134,6 @@ verbose_enabled() {
 	[[ $DEBUG_MODE -eq 1 || $VERBOSE_MODE -eq 1 || $DRY_RUN -eq 1 ]]
 }
 
-resolve_path() {
-    local path="$1"
-    local dir_path
-    local base_name
-
-    if [[ -d "$path" ]]; then
-        (
-            cd "$path" >/dev/null 2>&1
-            pwd -P
-        )
-        return
-    fi
-
-    dir_path=$(dirname "$path")
-    base_name=$(basename "$path")
-    (
-        cd "$dir_path" >/dev/null 2>&1
-        printf '%s/%s\n' "$(pwd -P)" "$base_name"
-    )
-}
-
 trim_whitespace() {
     local value="$1"
 
@@ -171,36 +154,32 @@ strip_optional_quotes() {
     printf '%s' "$value"
 }
 
-expand_home_path() {
+# Sets expanded_home_path. It does not print: a command substitution would
+# drop trailing newlines, and a path must keep every byte.
+set_expanded_home_path() {
     local path="$1"
 
     case "$path" in
-        "~")
-            printf '%s\n' "$HOME"
+        "~" | '$HOME' | '${HOME}')
+            expanded_home_path=$HOME
             ;;
         "~/"*)
-            printf '%s/%s\n' "$HOME" "${path#"~/"}"
-            ;;
-        '$HOME')
-            printf '%s\n' "$HOME"
+            expanded_home_path="$HOME/${path#"~/"}"
             ;;
         '$HOME/'*)
-            printf '%s/%s\n' "$HOME" "${path#'$HOME/'}"
-            ;;
-        '${HOME}')
-            printf '%s\n' "$HOME"
+            expanded_home_path="$HOME/${path#'$HOME/'}"
             ;;
         '${HOME}/'*)
-            printf '%s/%s\n' "$HOME" "${path#'${HOME}/'}"
+            expanded_home_path="$HOME/${path#'${HOME}/'}"
             ;;
         *)
-            printf '%s\n' "$path"
+            expanded_home_path=$path
             ;;
     esac
 }
 
-dotfiletracker_config_path() {
-    printf '%s/dotfiletracker/config\n' "${XDG_CONFIG_HOME:-"$HOME/.config"}"
+envmaker_config_path() {
+    printf '%s/envmaker/config\n' "${XDG_CONFIG_HOME:-"$HOME/.config"}"
 }
 
 read_dotfiles_dir_from_config() {
@@ -212,7 +191,7 @@ configure_dotfile_dir() {
     local config_file
     local configured_dir
 
-    config_file=$(dotfiletracker_config_path)
+    config_file=$(envmaker_config_path)
 
     if [[ -n "$dotfiles_dir_arg" ]]; then
         configured_dir="$dotfiles_dir_arg"
@@ -224,16 +203,43 @@ configure_dotfile_dir() {
         fi
     fi
 
-    configured_dir=$(expand_home_path "$configured_dir")
+    # No command substitution from here on: the root keeps trailing newlines.
+    set_expanded_home_path "$configured_dir"
+    configured_dir=$expanded_home_path
     if [[ -z "$configured_dir" ]]; then
         echo "Dotfiles directory is empty."
         echo "Set dotfiles_dir in $config_file, or pass --dotfiles-dir PATH."
         exit 1
     fi
 
-    dotfile_dir=$(resolve_path "$configured_dir")
+    # dotfile_dir is the one resolved root (dft_resolve_path, shared with the
+    # completion importer): discovery, Stow and the ls/del scan all get this
+    # value, so they cannot pick different directories. The configured
+    # spelling only names the alias that ls and del skip, and still matches
+    # stale links.
+    dotfile_dir_configured=$configured_dir
+    dotfile_dir_entered=1
+    if dft_resolve_path "$configured_dir"; then
+        dotfile_dir=$DFT_RESOLVED_PATH
+    else
+        # Neither the directory nor its parent can be entered, so there is
+        # nothing to discover or stow. ls and del can still match stale links
+        # by the configured spelling.
+        dotfile_dir_entered=0
+        dotfile_dir=$configured_dir
+        if [[ "$dotfile_dir" != /* ]] && dft_resolve_path .; then
+            dotfile_dir="${DFT_RESOLVED_PATH%/}/$dotfile_dir"
+        fi
+    fi
     dotfile_parts_dir="$dotfile_dir/parts"
     rules_dir="${dotfile_dir}/rules"
+}
+
+# Discovery and Stow run only in a root that dft_resolve_path could enter.
+require_dotfile_dir() {
+    [[ $dotfile_dir_entered -eq 1 ]] && return 0
+    echo "Dotfiles directory not found or not accessible: $dotfile_dir_configured" >&2
+    exit 1
 }
 
 resolve_symlink_target() {
@@ -245,146 +251,76 @@ resolve_symlink_target() {
         target="$(dirname "$link_path")/$target"
     fi
 
-    resolve_path "$target"
+    dft_resolve_path "$target" || return 1
+    printf '%s\n' "$DFT_RESOLVED_PATH"
 }
 
+# The one walk behind legacy ls, del --dry-run and del:
+# every symlink below HOME whose own link text lies under the configured root.
+# Writes NUL-separated records (identity, path, relative path, link text) to
+# stdout and fails on an incomplete scan, an ambiguous root, or a link whose
+# text it does not resolve (any ".." other than the leading ones of a relative
+# text, status 5). The scan
+# gets the resolved root explicitly and refuses to run, before it reads HOME,
+# when the configured path has a "." or ".." component or names another directory.
+# listdirs and execstow do not refuse such a spelling: they only use the one
+# resolved directory.
 list_stowed_links() {
-    local maxdepth="${1:-4}"
-    local link_path
-    local resolved_target
-
-    while IFS= read -r -d '' link_path; do
-        resolved_target=$(resolve_symlink_target "$link_path") || continue
-        if [[ "$resolved_target" == "$dotfile_dir" || "$resolved_target" == "$dotfile_dir/"* ]]; then
-            printf '%s\n' "$link_path"
-        fi
-    done < <(find "$HOME" -maxdepth "$maxdepth" -type l -print0 2>/dev/null)
+    perl "${script_dir}/bin/legacy_links.pl" scan "$HOME" "$dotfile_dir_configured" "$dotfile_dir"
 }
 
+# The one unlink boundary for legacy del: rechecks each recorded parent path
+# and link identity right before unlinking, and stops at the first change.
+remove_stowed_links() {
+    perl "${script_dir}/bin/legacy_links.pl" unlink "$HOME" "$1"
+}
+
+# Prints the paths of a record file, one per line; sets stowed_link_count.
+print_stowed_link_paths() {
+    local link_path _
+    stowed_link_count=0
+    # Fields: identity, path, relative path, link text; only the path is shown.
+    while IFS= read -r -d '' _ && IFS= read -r -d '' link_path &&
+        IFS= read -r -d '' _ && IFS= read -r -d '' _; do
+        printf '%s\n' "$link_path"
+        stowed_link_count=$((stowed_link_count + 1))
+    done < "$1"
+}
+
+# Before each Stow call, one shared walk (bin/stow_prepare.pl through
+# dft_prepare_legacy_stow in bin/stow_bridge.sh, also used by
+# util/add-zsh-completion.sh) prepares the target. Stow can unfold only a
+# folded directory symlink that belongs to the Stow directory of the current
+# call, and envmaker runs one Stow call per part, so the walk replaces a link
+# folded into another part with a real directory of per-entry links. It also
+# creates missing target directories for "stow" and moves conflicting regular
+# files aside as .orig backups. It follows only real target directories and the
+# package paths Stow visits, and fails before Stow on any inspection or
+# replacement error.
+FOLDED_LINKS_FOUND=0
 BACKUP_CONFLICTS_FOUND=0
 
-next_backup_path() {
-	local original_path="$1"
-	local backup_path="${original_path}.orig"
-	local suffix=1
-
-	while [[ -e "$backup_path" || -L "$backup_path" ]]; do
-		backup_path="${original_path}.orig.${suffix}"
-		((suffix++))
-	done
-
-	printf '%s\n' "$backup_path"
-}
-
-backup_conflicting_targets_for_package() {
-	local package_name="$1"
-	local package_entry
-	local relative_target_path
-	local target_path
-	local target_parent_path
-	local package_parent_path
-	local backup_path
-
-	while IFS= read -r -d '' package_entry; do
-		if [[ "${package_entry##*/}" == ".stow-local-ignore" ]]; then
-			continue
-		fi
-
-		relative_target_path="${package_entry#./"$package_name"/}"
-		target_path="$HOME/$relative_target_path"
-
-		# Stow folds a directory into a single symlink when nothing else lives
-		# there, so a nested target path can resolve back through that symlink
-		# into the package itself. That is an already-stowed file, not a
-		# conflict; without this check it gets treated as one and moved to
-		# target_path.orig, deleting it from the repo.
-		target_parent_path="${target_path%/*}"
-		package_parent_path="${package_entry%/*}"
-		if [[ "${target_path##*/}" == "${package_entry##*/}" \
-			&& "$target_parent_path" -ef "$package_parent_path" ]]; then
-			continue
-		fi
-
-		if [[ -e "$target_path" && ! -L "$target_path" && ! -d "$target_path" ]]; then
-			((BACKUP_CONFLICTS_FOUND += 1))
-			backup_path=$(next_backup_path "$target_path")
-			if [[ $DRY_RUN -eq 0 ]]; then
-				echo "Backing up existing file ${bold}${target_path}${boldend} to ${bold}${backup_path}${boldend}"
-			else
-				echo "Would back up existing file ${bold}${target_path}${boldend} to ${bold}${backup_path}${boldend}"
-			fi
-			if [[ $DRY_RUN -eq 0 ]]; then
-				mv "$target_path" "$backup_path"
-			fi
-		fi
-	done < <(find "./$package_name" -mindepth 1 ! -type d -print0)
-}
-
-backup_conflicting_targets() {
-	local package_name
-
-	for package_name in "$@"; do
-		backup_conflicting_targets_for_package "$package_name"
-	done
-}
-
-FOLDED_LINKS_FOUND=0
-
-# Stow folds a target directory into one symlink when a single package uses
-# it, and can unfold only a link that belongs to the Stow directory of the
-# current call. envmaker runs one Stow call per part, so a directory folded
-# into one part blocks every other part that needs it with "existing target
-# is not owned by stow" (cross-package directory ownership). Unfold such a link
-# the way Stow itself would: a real directory holding one relative symlink
-# per entry, so the owning part's files stay linked and Stow still sees
-# them as its own. Links into the current Stow directory are left to Stow,
-# which unfolds those itself.
-unfold_foreign_directory_symlinks_for_package() {
-	local package_name="$1"
-	local stow_dir="$2"
-	local package_dir_entry
-	local target_path
-	local link_dest
-	local resolved_target
-	local source_entry
-	local entry_name
-
-	while IFS= read -r -d '' package_dir_entry; do
-		target_path="$HOME/${package_dir_entry#./"$package_name"/}"
-		[[ -L "$target_path" && -d "$target_path" ]] || continue
-		resolved_target=$(resolve_symlink_target "$target_path") || continue
-		[[ "$resolved_target" == "$dotfile_dir/"* ]] || continue
-		[[ "$resolved_target" != "$stow_dir/"* ]] || continue
-
-		((FOLDED_LINKS_FOUND += 1))
-		if [[ $DRY_RUN -eq 1 ]]; then
-			echo "Would unfold directory symlink ${bold}${target_path}${boldend} (owned by ${resolved_target}) into a real directory"
-			continue
-		fi
-		echo "Unfolding directory symlink ${bold}${target_path}${boldend} (owned by ${resolved_target}) into a real directory"
-		link_dest=$(readlink "$target_path")
-		rm "$target_path"
-		mkdir "$target_path"
-		while IFS= read -r -d '' source_entry; do
-			entry_name="${source_entry##*/}"
-			if [[ "$link_dest" == /* ]]; then
-				ln -s "$link_dest/$entry_name" "$target_path/$entry_name"
-			else
-				# One level deeper than the folded link, so one more "../".
-				ln -s "../$link_dest/$entry_name" "$target_path/$entry_name"
-			fi
-		done < <(find "$resolved_target" -mindepth 1 -maxdepth 1 -print0)
-	done < <(find "./$package_name" -mindepth 1 -type d -print0)
-}
-
-unfold_foreign_directory_symlinks() {
+prepare_stow_targets() {
 	local stow_dir="$1"
-	local package_name
+	local create_dirs="$2"
+	local report
+	local line
 
-	shift
-	for package_name in "$@"; do
-		unfold_foreign_directory_symlinks_for_package "$package_name" "$stow_dir"
-	done
+	shift 2
+	FOLDED_LINKS_FOUND=0
+	BACKUP_CONFLICTS_FOUND=0
+	report=$(mktemp) || return 1
+	if ! dft_prepare_legacy_stow "$dotfile_dir" "$stow_dir" "$HOME" "$DRY_RUN" "$create_dirs" 1 "$report" "$@"; then
+		rm -f "$report"
+		return 1
+	fi
+	while IFS= read -r line; do
+		case "$line" in
+			folded=*) FOLDED_LINKS_FOUND=${line#folded=} ;;
+			backups=*) BACKUP_CONFLICTS_FOUND=${line#backups=} ;;
+		esac
+	done < "$report"
+	rm -f "$report"
 }
 
 # True when the target path currently resolves (through symlinks, including
@@ -579,7 +515,7 @@ if (($# == 0)); then
     exit 1
 fi
 
-script_dir=$(resolve_path "$(dirname "${BASH_SOURCE[0]}")")
+script_dir=$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 
 if [[ "$1" == init ]]; then
     if [[ ${#SOURCE_ARGS[@]} -gt 0 ]]; then
@@ -594,12 +530,15 @@ fi
 # Recovery uses recorded state and never requires available source checkouts.
 if [[ "$1" == recover ]]; then
     shift
-    if [[ $DRY_RUN -eq 1 && "${1:-}" != inspect ]]; then
+    if [[ $DRY_RUN -eq 1 && "${1:-}" != inspect && "${1:-}" != rebind-device ]]; then
         printf 'Recovery resume/restore does not accept --dry-run; use recover inspect for a read-only report.\n' >&2
         exit 1
     fi
     recovery_rc=0
-    if [[ "${1:-}" == inspect || "${1:-}" == --help || "${1:-}" == -h || $# -eq 0 ]]; then
+    if [[ "${1:-}" == rebind-device ]]; then
+        shift
+        perl "${script_dir}/bin/overlay_recover.pl" - - rebind-device "$DRY_RUN" "$@" || recovery_rc=$?
+    elif [[ "${1:-}" == inspect || "${1:-}" == --help || "${1:-}" == -h || $# -eq 0 ]]; then
         perl "${script_dir}/bin/overlay_recover.pl" - - "$@" || recovery_rc=$?
     else
         source "${script_dir}/bin/source_registry.sh"
@@ -614,6 +553,160 @@ source "${script_dir}/bin/source_registry.sh"
 source "${script_dir}/bin/discovery.sh"
 source "${script_dir}/bin/stow_bridge.sh"
 source "${script_dir}/bin/mutation_guard.sh"
+
+migrate_names() {
+    local config_home="${XDG_CONFIG_HOME:-"$HOME/.config"}"
+    local state_home="${XDG_STATE_HOME:-"$HOME/.local/state"}"
+    local old_config="${config_home}/dotfiletracker/config"
+    local new_config="${config_home}/envmaker/config"
+    local old_state="${state_home}/dotfiletracker"
+    local old_lock="${HOME}/.dotfiletracker-lock"
+    local old_owner="${HOME}/.dotfiletracker-owner.json"
+    local has_old=0 path
+    local reapply_mode="none" config_error=""
+    local parse_rc=0 parse_err=""
+    local report_file line reapply=0 migrated=0
+    local stow_exec="/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow"
+    local rc=0
+    local reapply_args=() source_arg
+
+    if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+        printf '%s\n' \
+            'Usage: ./envmaker.sh [--dry-run|-n] [--yes|-y|--batch|-b] [--dotfiles-dir PATH | --source ID=PATH ...] migrate-names' \
+            'Migrate legacy dotfiletracker configuration, state, lock, and ownership files to envmaker names.' \
+            'In stack mode, removes links owned by the legacy generation before reapplying under envmaker names.' \
+            'Refuses on a held legacy lock, an unfinished legacy operation, or conflicting old/new paths.'
+        return 0
+    fi
+    if [[ $# -ne 0 ]]; then
+        printf 'Usage: ./envmaker.sh [--dry-run|-n] [--yes|-y|--batch|-b] migrate-names\n' >&2
+        return 1
+    fi
+
+    for path in "$old_config" "$old_state" "$old_lock" "$old_owner"; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            has_old=1
+            break
+        fi
+    done
+    if [[ $has_old -eq 0 ]]; then
+        printf 'No legacy dotfiletracker paths found; nothing to migrate.\n'
+        return 0
+    fi
+
+    if [[ $DOTFILES_DIR_GIVEN -eq 1 ]]; then
+        reapply_mode=legacy
+        set_expanded_home_path "$DOTFILES_DIR_ARG"
+        if ! dft_resolve_path "$expanded_home_path" || [[ ! -d "$DFT_RESOLVED_PATH" ]]; then
+            config_error="Dotfiles directory not found or not accessible: $DOTFILES_DIR_ARG"
+        fi
+    elif [[ ${#SOURCE_ARGS[@]} -gt 0 ]]; then
+        if parse_err=$(dft_load_registry_from_file "$new_config" "" "${SOURCE_ARGS[@]}" 2>&1); then
+            reapply_mode=stack
+        else
+            config_error=${parse_err#envmaker: }
+            [[ -n "$config_error" ]] || config_error="Invalid --source configuration"
+        fi
+    else
+        local config_to_check=""
+        if [[ -f "$old_config" && ! -L "$old_config" ]]; then
+            config_to_check="$old_config"
+        elif [[ -f "$new_config" && ! -L "$new_config" ]]; then
+            config_to_check="$new_config"
+        fi
+        if [[ -n "$config_to_check" ]]; then
+            parse_err=$(mktemp) || return 1
+            parse_rc=0
+            dft_load_registry_from_file "$config_to_check" "" 2>"$parse_err" || parse_rc=$?
+            if [[ $parse_rc -eq 0 ]]; then
+                reapply_mode="$DFT_MODE"
+                if [[ "$reapply_mode" == legacy ]]; then
+                    set_expanded_home_path "$DFT_LEGACY_ROOT"
+                    if ! dft_resolve_path "$expanded_home_path" || [[ ! -d "$DFT_RESOLVED_PATH" ]]; then
+                        config_error="Dotfiles directory not found or not accessible: $DFT_LEGACY_ROOT"
+                    fi
+                fi
+            else
+                config_error=$(<"$parse_err")
+                config_error=${config_error#envmaker: }
+                [[ -n "$config_error" ]] || config_error="Configuration file has no valid dotfiles_dir or source.* entries: $config_to_check"
+            fi
+            rm -f "$parse_err"
+        fi
+    fi
+
+    if [[ $DRY_RUN -eq 0 ]]; then
+        confirm_continue
+    fi
+
+    report_file=$(mktemp) || return 1
+    rc=0
+    if [[ $DRY_RUN -eq 1 ]]; then
+        perl "${script_dir}/bin/migrate_names.pl" "$stow_exec" "${STOW_VERSION:-2.4.1}" \
+            --preview 1 --reapply-mode "$reapply_mode" --config-error "$config_error" --report "$report_file" || rc=$?
+    else
+        dft_stow_run "$stow_exec" migrate_names.pl \
+            --preview 0 --reapply-mode "$reapply_mode" --config-error "$config_error" --report "$report_file" || rc=$?
+    fi
+    if [[ $rc -ne 0 ]]; then
+        rm -f "$report_file"
+        return "$rc"
+    fi
+
+    while IFS= read -r line; do
+        case "$line" in
+            migrated=*) migrated=${line#migrated=} ;;
+            reapply=*) reapply=${line#reapply=} ;;
+        esac
+    done < "$report_file"
+    rm -f "$report_file"
+
+    if [[ $DRY_RUN -eq 0 && $migrated -eq 1 && $reapply -eq 1 ]]; then
+        if [[ $DEBUG_MODE -eq 1 ]]; then reapply_args+=(--debug); fi
+        if [[ $VERBOSE_MODE -eq 1 ]]; then reapply_args+=(--verbose); fi
+        reapply_args+=(--yes)
+        if [[ $DOTFILES_DIR_GIVEN -eq 1 ]]; then
+            reapply_args+=(--dotfiles-dir "$DOTFILES_DIR_ARG")
+        elif [[ ${#SOURCE_ARGS[@]} -gt 0 ]]; then
+            for source_arg in "${SOURCE_ARGS[@]}"; do
+                reapply_args+=(--source "$source_arg")
+            done
+        fi
+        printf 'Reapplying dotfiles under envmaker names...\n'
+        rc=0
+        bash "${script_dir}/envmaker.sh" "${reapply_args[@]}" execstow stow || rc=$?
+        if [[ $rc -ne 0 ]]; then
+            migrate_names_reapply_hint "$rc" "${reapply_args[@]}"
+            return "$rc"
+        fi
+    fi
+}
+
+# Print the single stderr hint for a failed final reapply after the name
+# migration itself finished. Commands are rendered Bash-safe from the exact
+# reapply arguments, so they can be copied as written.
+migrate_names_reapply_hint() {
+    local reapply_rc=$1 env_prefix="" recover_cmd rerun_cmd
+    shift
+    if [[ -n "${STOW_VERSION:-}" ]]; then
+        printf -v env_prefix 'STOW_VERSION=%q ' "$STOW_VERSION"
+    fi
+    printf -v recover_cmd '%q ' bash "${script_dir}/envmaker.sh" recover inspect
+    printf -v rerun_cmd '%q ' bash "${script_dir}/envmaker.sh" "$@" execstow stow
+    printf 'envmaker.sh: migrate-names finished the name migration, but the final reapply failed (exit %s). Fix the cause; if %s%sreports a pending operation, resolve it with recover resume or recover restore; then rerun from this directory: %s%s\n' \
+        "$reapply_rc" "$env_prefix" "$recover_cmd" "$env_prefix" "${rerun_cmd% }" >&2
+}
+
+if [[ "$1" == migrate-names ]]; then
+    shift
+    rc=0
+    migrate_names "$@" || rc=$?
+    exit "$rc"
+fi
+
+if ! dft_reject_legacy_names; then
+    exit 1
+fi
 
 stack_command() {
     case "$1" in
@@ -658,7 +751,7 @@ if [[ $DOTFILES_DIR_GIVEN -eq 0 && ( "$1" == ls || "$1" == del || ( "$1" == exec
     fi
 fi
 if ! dft_load_registry "$DOTFILES_DIR_ARG" "${SOURCE_ARGS[@]}"; then
-    printf 'Dotfiles directory is not configured.\nCreate %s with dotfiles_dir=/path/to/dotfiles, or pass --dotfiles-dir PATH.\n' "$(dotfiletracker_config_path)" >&2
+    printf 'Dotfiles directory is not configured.\nCreate %s with dotfiles_dir=/path/to/dotfiles, or pass --dotfiles-dir PATH.\n' "$(envmaker_config_path)" >&2
     exit 1
 fi
 if [[ "$DFT_MODE" == stack ]]; then
@@ -687,35 +780,43 @@ if [[ -n "${TERM:-}" ]] && command -v tput >/dev/null 2>&1; then
 	boldend=$(tput sgr0 2>/dev/null || true)
 fi
 
+# Temporary record file of one legacy ls or del run, removed on every exit path
+# (including a declined confirmation, which exits).
+stowed_link_records=""
+scan_stowed_links() {
+	stowed_link_records=$(mktemp) || exit 1
+	trap 'rm -f -- "$stowed_link_records"' EXIT
+	# exit, not return: a failed scan reports its own error, not the ERR trace.
+	list_stowed_links > "$stowed_link_records" || exit $?
+}
+
 #removes stowed links from $HOME
 function del(){
-	local links_to_remove=()
-	local link_path
+	local rc=0
 
-	while IFS= read -r link_path; do
-		links_to_remove+=("$link_path")
-	done < <(list_stowed_links 4)
-
+	scan_stowed_links
 	echo -e "Links to remove:\n"
-	printf '%s\n' "${links_to_remove[@]}"
+	print_stowed_link_paths "$stowed_link_records"
 	echo ""
-	if [[ ${#links_to_remove[@]} -eq 0 ]]; then
+	if [[ $stowed_link_count -eq 0 ]]; then
 		echo "No links managed by ${dotfile_dir} were found."
 		return 0
 	fi
 	confirm_continue
 	echo ""
 	if [[ $DRY_RUN -eq 1 ]]; then
-		printf 'Would remove %s managed link(s); no links were changed.\n' "${#links_to_remove[@]}"
+		printf 'Would remove %s managed link(s); no links were changed.\n' "$stowed_link_count"
 		return 0
 	fi
-	printf '%s\0' "${links_to_remove[@]}" | xargs -0 rm
+	remove_stowed_links "$stowed_link_records" || rc=$?
+	[[ $rc -eq 0 ]] || exit "$rc"
 }
 
 declare -a directories=()
 
 function listdirs(){
-	find_matching_directories "$dotfile_parts_dir"
+	require_dotfile_dir
+	find_matching_directories "$dotfile_parts_dir" || return 1
     echo -e "Directories found for this system:\n"
     for dir in "${directories[@]}"; do
 	    if [ -d "$dir" ]; then
@@ -736,7 +837,7 @@ function execstow(){
 	local package_name
 	local packages
 	local stow_args
-	local relative_dir
+	local create_dirs
 	local stow_verbosity
 	local stow_verb
 	local stow_version
@@ -766,7 +867,8 @@ function execstow(){
 		exit 1
 	fi
 
-	find_matching_directories "$dotfile_parts_dir"
+	require_dotfile_dir
+	find_matching_directories "$dotfile_parts_dir" || return 1
 
 	# Step 2: Loop through the array of directories
     debugEcho "Directories to process:"
@@ -817,22 +919,15 @@ function execstow(){
 			processed_file_count=$((processed_file_count + package_file_count))
 		done
 
-		if [[ $stowcmd == "stow" ]]; then
-			while IFS= read -r relative_dir; do
-				[[ -n "$relative_dir" ]] || continue
-				if [[ $DRY_RUN -eq 0 ]]; then
-					mkdir -p "$HOME/$relative_dir"
-				elif [[ $DEBUG_MODE -eq 1 ]]; then
-					echo "Would execute ${bold}mkdir -p \"$HOME/$relative_dir\"${boldend} ${dry_run_info_string}"
-				fi
-			done < <(find "." -mindepth 2 -type d | sed 's,^[^/]*/[^/]*/,,' )
-		fi
-
 		if [[ $stowcmd == "stow" || $stowcmd == "restow" ]]; then
-			FOLDED_LINKS_FOUND=0
-			unfold_foreign_directory_symlinks "$(pwd -P)" "${packages[@]}"
-			BACKUP_CONFLICTS_FOUND=0
-			backup_conflicting_targets "${packages[@]}"
+			create_dirs=0
+			if [[ $stowcmd == "stow" ]]; then
+				create_dirs=1
+			fi
+			if ! prepare_stow_targets "$(pwd -P)" "$create_dirs" "${packages[@]}"; then
+				echo "Stopped before Stow in ${dir}: a target path could not be inspected or prepared." >&2
+				exit 1
+			fi
 			if [[ $DRY_RUN -eq 1 && $((BACKUP_CONFLICTS_FOUND + FOLDED_LINKS_FOUND)) -gt 0 ]]; then
 				skip_stow_execution=1
 			else
@@ -960,8 +1055,9 @@ function run_post_stow_hooks(){
 
 #lists stowed links in $HOME
 function ls(){
+	scan_stowed_links
 	echo -e "Symlinks to dotfiles:\n"
-	list_stowed_links 2
+	print_stowed_link_paths "$stowed_link_records"
 }
 
 # Extract the function name from the first argument

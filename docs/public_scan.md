@@ -49,8 +49,9 @@ executable/module pair from `docs/prerequisites.md` and these commands on `PATH`
   `mktemp`, `mv`, `readlink`, `rm`, `rmdir`, `stat`.
 - Runtime context and helpers: `env`, `git`, `hostname`, `tput`, `true`, `uname`.
 
-`check_public.sh` checks this complete list before syntax or runtime tests,
-including external `true` used by Perl helpers, and checks the pinned Stow path.
+`check_public.sh` checks this list and the pinned Stow path before running
+syntax and runtime tests. Hostname and OS discovery also use a `sort` that
+supports `-z`.
 Zsh validates converted aliases; POSIX AWK (including `mawk`) supports the
 conversion and legacy package summaries. GNU AWK extensions are not required.
 `tput` is optional for envmaker itself but included in the check environment.

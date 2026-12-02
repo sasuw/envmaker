@@ -18,7 +18,7 @@ Rewrite Zsh/Bash function definitions by removing the `function` keyword,
 converting `function name { ... }` or `function name() { ... }` to `name() { ... }`.
 
 Options:
-  --dotfiles-dir PATH  Override the directory from dotfiletracker/config
+  --dotfiles-dir PATH  Override the directory from envmaker/config
   --source ID          Rewrite only this configured stack source
   -n, --dry-run        Show what files would be modified without changing them
   -h, --help           Show this help
@@ -99,7 +99,7 @@ rewrite_file() {
 
     target_dir="$(dirname "$target_file")"
     if [[ $dry_run -eq 1 ]]; then
-        tmp_file=$(mktemp "${TMPDIR:-/tmp}/dotfiletracker-rfk.XXXXXX")
+        tmp_file=$(mktemp "${TMPDIR:-/tmp}/envmaker-rfk.XXXXXX")
     else
         tmp_file=$(mktemp "${target_dir}/.rfk.XXXXXX")
     fi
@@ -118,13 +118,13 @@ rewrite_file() {
     fi
 
     ((files_changed += 1))
-    backup_path=$(dotfiletracker_next_backup_path "$target_file")
+    backup_path=$(envmaker_next_backup_path "$target_file")
 
     if [[ $dry_run -eq 1 ]]; then
         echo "Would update $target_file (backup: $backup_path)"
         rm -f "$tmp_file"
     else
-        dotfiletracker_preserve_file_mode "$target_file" "$tmp_file"
+        envmaker_preserve_file_mode "$target_file" "$tmp_file"
         cp -p "$target_file" "$backup_path"
         mv -f "$tmp_file" "$target_file"
         echo "Updated $target_file (backup: $backup_path)"
@@ -143,6 +143,7 @@ process_directory() {
 }
 
 # Explicit paths and legacy root overrides obey the same target ownership guard.
+dft_reject_legacy_names || exit 1
 explicit_paths=0
 [[ ${#targets[@]} -eq 0 ]] || explicit_paths=1
 dft_write_destination "$dotfiles_dir" "$source_id" "$explicit_paths" || exit 1
@@ -151,9 +152,9 @@ dft_guard_legacy_entry "$dry_run" "${SCRIPT_DIR}/remove_function_keyword.sh" "${
 dft_check_stack_enabled || exit 1
 
 if ((${#targets[@]} == 0)); then
+    # The root as dft_write_destination set it, with no command substitution
+    # on the way: a root whose name ends in newlines keeps them.
     dotfiles_dir=$DFT_WRITE_ROOT
-
-    dotfiles_dir=$(dotfiletracker_expand_home_path "$(dotfiletracker_strip_optional_quotes "$(dotfiletracker_trim_whitespace "$dotfiles_dir")")")
     [[ -n "$dotfiles_dir" ]] || fail "Dotfiles directory is empty"
     [[ -d "$dotfiles_dir" ]] || fail "Dotfiles directory not found: $dotfiles_dir"
 

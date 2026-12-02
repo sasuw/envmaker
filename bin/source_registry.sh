@@ -4,7 +4,7 @@
 # This library does not change shell options, cwd, files, or persistent state.
 
 dft_error() {
-    printf 'dotfiletracker: %s\n' "$*" >&2
+    printf 'envmaker: %s\n' "$*" >&2
     return 1
 }
 
@@ -24,15 +24,55 @@ dft_unquote() {
 }
 
 # These are literal config prefixes, expanded explicitly rather than by Bash.
+# The result goes to DFT_EXPANDED_HOME, not to stdout: a command substitution
+# would drop trailing newlines, and a path must keep every byte.
 # shellcheck disable=SC2016,SC2088
-dft_expand_home() {
+dft_set_expanded_home() {
     case "$1" in
-        '~'|'$HOME'|'${HOME}') printf '%s\n' "$HOME" ;;
-        '~/'*) printf '%s/%s\n' "$HOME" "${1#'~/'}" ;;
-        '$HOME/'*) printf '%s/%s\n' "$HOME" "${1#'$HOME/'}" ;;
-        '${HOME}/'*) printf '%s/%s\n' "$HOME" "${1#'${HOME}/'}" ;;
-        *) printf '%s\n' "$1" ;;
+        '~'|'$HOME'|'${HOME}') DFT_EXPANDED_HOME=$HOME ;;
+        '~/'*) DFT_EXPANDED_HOME="$HOME/${1#'~/'}" ;;
+        '$HOME/'*) DFT_EXPANDED_HOME="$HOME/${1#'$HOME/'}" ;;
+        '${HOME}/'*) DFT_EXPANDED_HOME="$HOME/${1#'${HOME}/'}" ;;
+        *) DFT_EXPANDED_HOME=$1 ;;
     esac
+}
+
+dft_expand_home() {
+    dft_set_expanded_home "$1"
+    printf '%s\n' "$DFT_EXPANDED_HOME"
+}
+
+# The one way a legacy dotfiles root is resolved before discovery, Stow, the
+# ls/del scan or a companion writer uses it: physically, as the kernel follows
+# the path as written, so ".." after a symlink means the parent of the link's
+# target. CDPATH never picks the directory, and a failed cd never leaves the
+# current directory as the answer. Sets DFT_RESOLVED_PATH to the directory, or
+# for an entry that is not a directory to its resolved parent plus its name.
+# Fails when neither can be entered. Callers read the variable; nothing is
+# printed, so a name that ends in newlines keeps them.
+# shellcheck disable=SC2034 # DFT_RESOLVED_PATH is read by the sourcing script.
+dft_resolve_path() {
+    local path="$1" base_name="" physical_dir
+    DFT_RESOLVED_PATH=""
+    # A relative path names an entry of the current directory, "-" included.
+    [[ "$path" == /* ]] || path="./$path"
+    if [[ ! -d "$path" ]]; then
+        while [[ "$path" == */ ]]; do
+            path=${path%/}
+        done
+        base_name=${path##*/}
+        path=${path%/*}
+        [[ -n "$base_name" ]] || return 1
+        [[ -n "$path" ]] || path=/
+    fi
+    # The x after pwd's own newline protects newlines at the end of the name.
+    physical_dir=$(CDPATH='' cd -P -- "$path" >/dev/null 2>&1 && pwd -P && printf x) || return 1
+    physical_dir=${physical_dir%$'\n'x}
+    if [[ -z "$base_name" ]]; then
+        DFT_RESOLVED_PATH=$physical_dir
+    else
+        DFT_RESOLVED_PATH="${physical_dir%/}/$base_name"
+    fi
 }
 
 # Bracket ranges follow Bash's collation locale. Scope C to this builtin check
@@ -72,13 +112,35 @@ dft_add_source() {
     DFT_SOURCE_ROOTS+=("$root")
 }
 
+dft_reject_legacy_names() {
+    local config_home="${XDG_CONFIG_HOME:-"$HOME/.config"}"
+    local state_home="${XDG_STATE_HOME:-"$HOME/.local/state"}"
+    local path joined
+    local found=()
+    for path in \
+        "${config_home}/dotfiletracker/config" \
+        "${state_home}/dotfiletracker" \
+        "${HOME}/.dotfiletracker-lock" \
+        "${HOME}/.dotfiletracker-owner.json"; do
+        if [[ -e "$path" || -L "$path" ]]; then
+            found+=("$path")
+        fi
+    done
+    if [[ ${#found[@]} -gt 0 ]]; then
+        joined=$(printf '%s, ' "${found[@]}")
+        joined=${joined%, }
+        dft_error "Legacy dotfiletracker paths exist (${joined}); run envmaker.sh migrate-names first"
+        return 1
+    fi
+}
+
 # Explicit legacy root bypasses configuration. Repeated CLI sources replace it.
 # Otherwise scan the entire config, including after a legacy value, to reject
 # mixed registries instead of letting a writer silently choose one source.
-dft_load_registry() {
-    local legacy_override="$1"
-    shift
-    local config_file="${XDG_CONFIG_HOME:-"$HOME/.config"}/dotfiletracker/config"
+dft_load_registry_from_file() {
+    local config_file="$1"
+    local legacy_override="$2"
+    shift 2
     local line key value legacy_seen=0
     DFT_MODE=legacy
     DFT_LEGACY_ROOT=""
@@ -129,6 +191,12 @@ dft_load_registry() {
     fi
 }
 
+dft_load_registry() {
+    local legacy_override="$1"
+    shift
+    dft_load_registry_from_file "${XDG_CONFIG_HOME:-"$HOME/.config"}/envmaker/config" "$legacy_override" "$@"
+}
+
 # Legacy-only config readers must never silently select a stack write root.
 dft_require_legacy() {
     [[ "$DFT_MODE" == legacy ]] || {
@@ -152,17 +220,19 @@ dft_write_destination() {
     [[ -z "$override" || -z "$source_id" ]] || { dft_error 'Cannot combine --source with --dotfiles-dir'; return 1; }
     if [[ -n "$override" ]]; then
         dft_load_registry "$override" || return 1
-        DFT_WRITE_ROOT=$(dft_expand_home "$override")
+        dft_set_expanded_home "$override"
+        DFT_WRITE_ROOT=$DFT_EXPANDED_HOME
         return 0
     fi
-    if [[ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/dotfiletracker/config" && "$explicit_paths" == 1 && -z "$source_id" ]]; then
+    if [[ ! -f "${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config" && "$explicit_paths" == 1 && -z "$source_id" ]]; then
         DFT_MODE=legacy
         return 0
     fi
     dft_load_registry '' || return 1
     if [[ "$DFT_MODE" == legacy ]]; then
         [[ -z "$source_id" ]] || { dft_error '--source requires stack configuration'; return 1; }
-        DFT_WRITE_ROOT=$(dft_expand_home "$DFT_LEGACY_ROOT")
+        dft_set_expanded_home "$DFT_LEGACY_ROOT"
+        DFT_WRITE_ROOT=$DFT_EXPANDED_HOME
         return 0
     fi
     if [[ -z "$source_id" ]]; then

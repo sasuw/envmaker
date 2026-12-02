@@ -4,7 +4,7 @@ source "$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)/bin/
 # shellcheck source=bin/mutation_guard.sh
 source "$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)/bin/mutation_guard.sh"
 
-dotfiletracker_trim_whitespace() {
+envmaker_trim_whitespace() {
     local value="$1"
 
     value="${value#"${value%%[![:space:]]*}"}"
@@ -12,7 +12,7 @@ dotfiletracker_trim_whitespace() {
     printf '%s' "$value"
 }
 
-dotfiletracker_strip_optional_quotes() {
+envmaker_strip_optional_quotes() {
     local value="$1"
 
     if [[ ${#value} -ge 2 && "$value" == \"*\" && "$value" == *\" ]]; then
@@ -24,7 +24,7 @@ dotfiletracker_strip_optional_quotes() {
     printf '%s' "$value"
 }
 
-dotfiletracker_expand_home_path() {
+envmaker_expand_home_path() {
     local file_path="$1"
     local tilde_prefix="~"
     local home_variable="\$HOME"
@@ -55,11 +55,11 @@ dotfiletracker_expand_home_path() {
     esac
 }
 
-dotfiletracker_read_dotfiles_dir_from_config() {
+envmaker_read_dotfiles_dir_from_config() {
     dft_read_legacy_config
 }
 
-dotfiletracker_next_backup_path() {
+envmaker_next_backup_path() {
     local original_path="$1"
     local backup_path="${original_path}.orig"
     local suffix=1
@@ -72,7 +72,7 @@ dotfiletracker_next_backup_path() {
     printf '%s\n' "$backup_path"
 }
 
-dotfiletracker_preserve_file_mode() {
+envmaker_preserve_file_mode() {
     local source_file="$1"
     local destination_file="$2"
     local file_mode
@@ -85,7 +85,7 @@ dotfiletracker_preserve_file_mode() {
     chmod "$file_mode" "$destination_file"
 }
 
-dotfiletracker_is_shell_source_file() {
+envmaker_is_shell_source_file() {
     local target_file="$1"
     local base_name
     local first_line=""
@@ -109,7 +109,7 @@ dotfiletracker_is_shell_source_file() {
     return 1
 }
 
-dotfiletracker_is_zsh_source_file() {
+envmaker_is_zsh_source_file() {
     local target_file="$1"
     local base_name
     local first_line=""

@@ -18,7 +18,7 @@ Convert static shell alias assignments to functions. Normal alias bodies receive
 `"$@"`; aliases implemented as anonymous functions keep their existing bodies.
 
 Options:
-  --dotfiles-dir PATH  Override the directory from dotfiletracker/config
+  --dotfiles-dir PATH  Override the directory from envmaker/config
   --source ID          Rewrite only this configured stack source
   -n, --dry-run        Show what files would be modified without changing them
   -h, --help           Show this help
@@ -295,13 +295,13 @@ rewrite_file() {
     [[ -r "$target_file" ]] || return 0
     grep -Eq "^[[:space:]]*alias[[:space:]]+([^[:space:]=]+=|[\"']|-)" "$target_file" || return 0
 
-    if dotfiletracker_is_zsh_source_file "$target_file"; then
+    if envmaker_is_zsh_source_file "$target_file"; then
         use_function_keyword=1
     fi
 
     target_dir=$(dirname "$target_file")
     if [[ $dry_run -eq 1 ]]; then
-        active_tmp_file=$(mktemp "${TMPDIR:-/tmp}/dotfiletracker-catf.XXXXXX")
+        active_tmp_file=$(mktemp "${TMPDIR:-/tmp}/envmaker-catf.XXXXXX")
     else
         active_tmp_file=$(mktemp "${target_dir}/.catf.XXXXXX")
     fi
@@ -316,13 +316,13 @@ rewrite_file() {
     fi
 
     files_changed=$((files_changed + 1))
-    backup_path=$(dotfiletracker_next_backup_path "$target_file")
+    backup_path=$(envmaker_next_backup_path "$target_file")
 
     if [[ $dry_run -eq 1 ]]; then
         printf 'Would update %s (backup: %s)\n' "$target_file" "$backup_path"
         rm -f "$active_tmp_file"
     else
-        dotfiletracker_preserve_file_mode "$target_file" "$active_tmp_file"
+        envmaker_preserve_file_mode "$target_file" "$active_tmp_file"
         cp -p "$target_file" "$backup_path"
         mv -f "$active_tmp_file" "$target_file"
         printf 'Updated %s (backup: %s)\n' "$target_file" "$backup_path"
@@ -335,13 +335,14 @@ process_directory() {
     local entry
 
     while IFS= read -r -d '' entry; do
-        if [[ -f "$entry" ]] && dotfiletracker_is_shell_source_file "$entry" && grep -Iq . "$entry" 2>/dev/null; then
+        if [[ -f "$entry" ]] && envmaker_is_shell_source_file "$entry" && grep -Iq . "$entry" 2>/dev/null; then
             rewrite_file "$entry"
         fi
     done < <(find "$directory" -type f ! -path '*/.git/*' ! -name '*.orig' ! -name '*.orig.*' ! -name '*.bak' ! -name '*.swp' ! -name '*~' -print0)
 }
 
 # Explicit paths and legacy root overrides obey the same target ownership guard.
+dft_reject_legacy_names || exit 1
 explicit_paths=0
 [[ ${#targets[@]} -eq 0 ]] || explicit_paths=1
 dft_write_destination "$dotfiles_dir" "$source_id" "$explicit_paths" || exit 1
@@ -350,9 +351,9 @@ dft_guard_legacy_entry "$dry_run" "${SCRIPT_DIR}/convert_aliases_to_functions.sh
 dft_check_stack_enabled || exit 1
 
 if ((${#targets[@]} == 0)); then
+    # The root as dft_write_destination set it, with no command substitution
+    # on the way: a root whose name ends in newlines keeps them.
     dotfiles_dir=$DFT_WRITE_ROOT
-
-    dotfiles_dir=$(dotfiletracker_expand_home_path "$(dotfiletracker_strip_optional_quotes "$(dotfiletracker_trim_whitespace "$dotfiles_dir")")")
     [[ -n "$dotfiles_dir" ]] || fail "Dotfiles directory is empty"
     [[ -d "$dotfiles_dir" ]] || fail "Dotfiles directory not found: $dotfiles_dir"
 

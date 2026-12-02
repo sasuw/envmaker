@@ -10,9 +10,10 @@ use IO::Select;
 use POSIX ();
 use Test::More;
 use lib dirname(dirname(abs_path(__FILE__))) . '/bin';
-use Dotfiletracker::OverlayPlanner;
-use Dotfiletracker::TargetGuard;
-use Dotfiletracker::OverlayState;
+use Envmaker::OverlayPlanner;
+use Envmaker::TargetGuard;
+use Envmaker::OverlayState;
+use Envmaker::StowRuntime qw(load_stow);
 
 use lib dirname(abs_path(__FILE__));
 use FixtureLifecycle;
@@ -35,20 +36,20 @@ sub read_file { open my $fh, '<', $_[0] or die $!; return do { local $/; <$fh> }
 sub fixture {
     my $base = "$root/" . ++$serial;
     my $home = "$base/home";
-    make_path("$home/.config/dotfiletracker", "$base/generic/parts", "$base/personal/parts", "$base/caller");
+    make_path("$home/.config/envmaker", "$base/generic/parts", "$base/personal/parts", "$base/caller");
     write_file("$home/.overlay-state-test", 'fixture');
-    write_file("$home/.config/dotfiletracker/config", "source.generic=$base/generic\nsource.personal=$base/personal\n");
+    write_file("$home/.config/envmaker/config", "source.generic=$base/generic\nsource.personal=$base/personal\n");
     my %env = (%ENV, HOME => $home, XDG_CONFIG_HOME => "$home/.config", XDG_STATE_HOME => "$home/.local/state",
         XDG_DATA_HOME => "$home/.local/share", XDG_CACHE_HOME => "$home/.cache", TERM => 'dumb');
     delete @env{qw(BASH_ENV ENV DFT_GUARD_FD)};
     return { base => $base, home => $home, generic => "$base/generic", personal => "$base/personal", env => \%env,
-             state => "$home/.local/state/dotfiletracker", cwd => "$base/caller" };
+             state => "$home/.local/state/envmaker", cwd => "$base/caller" };
 }
 sub run {
     my ($f, @command) = @_;
     local %ENV = %{$f->{env}};
     my $cwd = getcwd(); chdir $f->{cwd} or die $!;
-    my @result = Dotfiletracker::OverlayPlanner::capture(@command);
+    my @result = Envmaker::OverlayPlanner::capture(@command);
     chdir $cwd or die $!;
     return @result;
 }
@@ -68,7 +69,7 @@ sub recover_ok {
     ok($ok, "recovery $action succeeds") or diag($err, $out);
     return $out;
 }
-sub receipt { return Dotfiletracker::TargetGuard::read_json("$_[0]{state}/applied.json"); }
+sub receipt { return Envmaker::TargetGuard::read_json("$_[0]{state}/applied.json"); }
 sub case_test {
     my ($name, $callback) = @_;
     return if @ARGV && !grep { $_ eq $name } @ARGV;
@@ -171,7 +172,7 @@ case_test 'external descriptor boundary across stack legacy hooks rules and fall
                 my $f = fixture();
                 write_file("$f->{generic}/common/pkg/.setting", 'source');
                 if ($mode eq 'legacy') {
-                    write_file("$f->{home}/.config/dotfiletracker/config", "dotfiles_dir=$f->{generic}\n");
+                    write_file("$f->{home}/.config/envmaker/config", "dotfiles_dir=$f->{generic}\n");
                 }
                 # The fallback entry is the built-in hostname selector, the
                 # only ruleless part name discovery executes.
@@ -184,7 +185,7 @@ case_test 'external descriptor boundary across stack legacy hooks rules and fall
 [[ ! ${DFT_GUARD_FD+x} ]] || exit 91
 # Inspect the shell itself before exec/CLOEXEC could hide an extra copy.
 for guard_handle in /dev/fd/*; do
-    if [[ "$guard_handle" -ef "$HOME/.dotfiletracker-lock" ]]; then exit 92; fi
+    if [[ "$guard_handle" -ef "$HOME/.envmaker-lock" ]]; then exit 92; fi
 done
 BASH
                 chmod 0755, $script or die $!;
@@ -208,7 +209,7 @@ case_test 'ruleless parts never execute their name in legacy and stack modes' =>
     for my $mode (qw(legacy stack)) {
         for my $nested (0, 1) {
             my $f = fixture();
-            write_file("$f->{home}/.config/dotfiletracker/config", "dotfiles_dir=$f->{generic}\n") if $mode eq 'legacy';
+            write_file("$f->{home}/.config/envmaker/config", "dotfiles_dir=$f->{generic}\n") if $mode eq 'legacy';
             my $log = "$f->{base}/tripwire.log";
             for my $name (qw(selector application demoapp)) {
                 write_file("$f->{base}/tools/$name", "#!/bin/sh\nprintf '%s\\n' '$name' >> '$log'\nprintf 'selected\\n'\n");
@@ -239,7 +240,7 @@ case_test 'Bash function fallbacks select OS directories in legacy and stack mod
     for my $mode (qw(legacy stack)) {
         for my $nested (0, 1) {
             my $f = fixture();
-            write_file("$f->{home}/.config/dotfiletracker/config", "dotfiles_dir=$f->{generic}\n") if $mode eq 'legacy';
+            write_file("$f->{home}/.config/envmaker/config", "dotfiles_dir=$f->{generic}\n") if $mode eq 'legacy';
             write_file("$f->{base}/os_probe.sh", "source \"\$1/bin/common.sh\"\nostype\n");
             my ($probed, $os) = run($f, 'bash', "$f->{base}/os_probe.sh", $repo);
             ok($probed, 'source-local OS function is available');
@@ -264,14 +265,14 @@ case_test 'shebangless rules and legacy hooks retain Bash execution' => sub {
     for my $mode (qw(legacy stack)) {
         for my $nested (0, 1) {
             my $f = fixture();
-            write_file("$f->{home}/.config/dotfiletracker/config", "dotfiles_dir=$f->{generic}\n") if $mode eq 'legacy';
+            write_file("$f->{home}/.config/envmaker/config", "dotfiles_dir=$f->{generic}\n") if $mode eq 'legacy';
             write_file("$f->{generic}/parts/selected/pkg/.bash-rule-choice", 'selected');
             my $body = <<'BASH';
 [[ -n ${BASH_VERSION:-} && ! ${DFT_GUARD_FD+x} ]] || exit 91
 values=(bash execution)
 [[ ${values[1]} == execution ]] || exit 92
 for guard_handle in /dev/fd/*; do
-    if [[ "$guard_handle" -ef "$HOME/.dotfiletracker-lock" ]]; then exit 93; fi
+    if [[ "$guard_handle" -ef "$HOME/.envmaker-lock" ]]; then exit 93; fi
 done
 BASH
             my $rule = "$f->{generic}/rules/selected";
@@ -297,17 +298,17 @@ case_test 'external boundary closes original and verified duplicate with old lea
     plan skip_all => 'Linux child subreaper required to reap detached fixture descendants' unless enable_boundary_reaper();
     for my $old_leak ($ENV{DFT_TEST_REVERSE} ? (1, 0) : (0, 1)) {
         my $f = fixture();
-        write_file("$f->{home}/.config/dotfiletracker/config", "dotfiles_dir=$f->{generic}\n");
+        write_file("$f->{home}/.config/envmaker/config", "dotfiles_dir=$f->{generic}\n");
         local %ENV = %{$f->{env}};
         my @occupied;
         for (1 .. 16) { open my $fh, '<', '/dev/null' or die $!; push @occupied, $fh; }
-        my $guard = Dotfiletracker::TargetGuard->new(mode => 'legacy');
+        my $guard = Envmaker::TargetGuard->new(mode => 'legacy');
         cmp_ok(fileno($guard->{fh}), '>', 16, 'descriptor number is discovered, not fixed at three');
         my $parent_flags = fcntl($guard->{fh}, F_GETFD, 0);
         ok($parent_flags & FD_CLOEXEC, 'parent descriptor starts close-on-exec');
         boundary_round($f, sub {
             $ENV{DFT_GUARD_FD} = $guard->inherited_fd;
-            my $verified = Dotfiletracker::TargetGuard->for_entry(mode => 'legacy');
+            my $verified = Envmaker::TargetGuard->for_entry(mode => 'legacy');
             fileno($verified->{fh}) != $ENV{DFT_GUARD_FD} or die 'verification must duplicate the inherited descriptor';
             fcntl($verified->{fh}, F_SETFD, 0) or die $!; # Recreate both inheritable copies of the old leak.
             my @command = ($perl, "$repo/tests/overlay_state_driver.pl", 'external-worker');
@@ -373,7 +374,7 @@ sub local_targets_fixture {
     if ($inside_home) {
         for my $source (qw(generic personal)) { $f->{$source} = "$f->{home}/.local/share/checkouts/$source"; }
         make_path("$f->{generic}/parts", "$f->{personal}/parts");
-        write_file("$f->{home}/.config/dotfiletracker/config", "source.generic=$f->{generic}\nsource.personal=$f->{personal}\n");
+        write_file("$f->{home}/.config/envmaker/config", "source.generic=$f->{generic}\nsource.personal=$f->{personal}\n");
     }
     make_path("$f->{home}/.local/share", "$f->{personal}/parts/application");
     write_file("$f->{generic}/common/pkg/.local/bin/demo", 'generic');
@@ -390,7 +391,7 @@ case_test 'Stow home link text under local state covers apply inspection writers
         my $applied = apply_ok($f) or next;
         for my $target ('.local/bin/demo', '.local/share/app/data') {
             my $depth = $target eq '.local/bin/demo' ? 2 : 3;
-            my $expected = ('../' x $depth) . ".local/state/dotfiletracker/stow/$applied->{generation}/$target";
+            my $expected = ('../' x $depth) . ".local/state/envmaker/stow/$applied->{generation}/$target";
             is(readlink("$f->{home}/$target"), $expected, 'actual Stow uses target-root-relative text');
             is(receipt($f)->{links}{$target}, $expected, 'receipt matches actual Stow literal text');
         }
@@ -492,7 +493,7 @@ case_test 'recover old shortest-path receipts after real Stow installed local ta
             }
             my ($ok, undef, $err) = driver($f, $operation eq 'apply' ? 'apply' : 'migrate', 'old-link-receipt');
             ok(!$ok && $err =~ /Injected old shortest-path receipt/, 'old defective receipt retained after actual Stow');
-            my $pending = Dotfiletracker::TargetGuard::read_json("$f->{state}/pending.json");
+            my $pending = Envmaker::TargetGuard::read_json("$f->{state}/pending.json");
             is($pending->{phase}, 'stow-complete', 'recreates the reviewed stuck phase');
             isnt(readlink("$f->{home}/.local/bin/demo"), $pending->{new}{links}{'.local/bin/demo'}, 'actual Stow link differs from defective recorded text');
             recover_ok($f, 'inspect');
@@ -516,7 +517,7 @@ case_test 'recover old shortest-path receipts after real Stow installed local ta
     }
     my $f = local_targets_fixture(0);
     driver($f, 'apply', 'old-link-receipt');
-    my $pending = Dotfiletracker::TargetGuard::read_json("$f->{state}/pending.json");
+    my $pending = Envmaker::TargetGuard::read_json("$f->{state}/pending.json");
     my $replacement = $pending->{new}{links}{'.local/bin/demo'};
     unlink "$f->{home}/.local/bin/demo" or die $!;
     symlink $replacement, "$f->{home}/.local/bin/demo" or die $!;
@@ -555,6 +556,120 @@ case_test 'real generations, live edits, no-op, inheritance and deletion without
     ok($ok, 'delete uses retained generation without source discovery') or diag($err);
     ok(!-e "$f->{home}/.setting" && !-l "$f->{home}/.setting", 'obsolete home link removed');
     ok(!receipt($f)->{generation}, 'empty applied receipt has no invented generation');
+};
+
+case_test 'filesystem UUID distinguishes a reboot from a replaced device' => sub {
+    my $f = fixture();
+    my $target = '.config/settings/example';
+    write_file("$f->{generic}/common/pkg/$target", 'source');
+    apply_ok($f);
+    my ($planned, $plan_json, $plan_error) = run($f, 'bash', "$repo/envmaker.sh", 'plan');
+    ok($planned, 'stack plan available for restow') or diag($plan_error);
+    my $plan = Envmaker::TargetGuard::json()->decode($plan_json);
+    my $prior = receipt($f);
+    my ($device) = stat $f->{home};
+    my $old_device = $device + 1;
+    my $uuid = '00000000-0000-4000-8000-000000000001';
+    my $old_boot = '00000000-0000-4000-8000-000000000002';
+    my $new_boot = '00000000-0000-4000-8000-000000000003';
+    for my $identity (values %{$prior->{ancestors}}) { $identity =~ s/^\d+:/$old_device:/; }
+    $prior->{ancestors_filesystem} = { boot_id => $old_boot, devices => { $old_device => $uuid } };
+    Envmaker::OverlayState::write_json("$f->{state}/applied.json", $prior);
+
+    local %ENV = %{$f->{env}};
+    my $context = { boot_id => $old_boot, devices => { $device => $uuid } };
+    local *Envmaker::OverlayState::_filesystem_context = sub { $context };
+    my $preview = sub { Envmaker::OverlayState->new(mode => 'inspect')->preview(sub { $plan }); };
+    ok(!eval { $preview->(); 1 }, 'device-number mismatch within one boot is refused');
+    like($@, qr/Managed target ancestor was replaced/, 'same-boot identity guard is active');
+    $context->{boot_id} = $new_boot;
+    $context->{devices}{$device} = $old_boot;
+    ok(!eval { $preview->(); 1 }, 'different UUID with the same inode is refused');
+    like($@, qr/Managed target ancestor was replaced/, 'different filesystem remains a conflict');
+    $context->{devices}{$device} = $uuid;
+    my $view = Envmaker::OverlayState->new(mode => 'inspect')->inspect_applied;
+    ok($view->{targets}[0]{owned}, 'listing recognizes the recorded links across a reboot');
+    is($preview->()->{previous_generation}, $prior->{generation}, 'preview recognizes the filesystem after reboot');
+    is_deeply(receipt($f), $prior, 'read-only commands preserve the receipt');
+    my $state = Envmaker::OverlayState->new(source_roots => [$f->{generic}, $f->{personal}]);
+    my $applied = $state->apply(sub { $plan }, 'restow');
+    ok($applied->{noop}, 'unchanged restow refreshes the receipt without running Stow');
+    is($applied->{generation}, $prior->{generation}, 'restow keeps the same generation');
+    is_deeply(receipt($f)->{ancestors_filesystem}, { boot_id => $new_boot, devices => { $device => $uuid } },
+        'receipt records the current device and boot');
+};
+
+case_test 'legacy rebinding requires the verified UUID and all recorded links' => sub {
+    my $f = fixture();
+    my $target = '.config/settings/example';
+    my $path = "$f->{home}/$target";
+    write_file("$f->{generic}/common/pkg/$target", 'source');
+    apply_ok($f);
+    my ($device) = stat $f->{home};
+    my $old_device = $device + 1;
+    my $uuid = '00000000-0000-4000-8000-000000000001';
+    my $boot = '00000000-0000-4000-8000-000000000002';
+    my $prior = receipt($f);
+    delete $prior->{ancestors_filesystem};
+    for my $identity (values %{$prior->{ancestors}}) { $identity =~ s/^\d+:/$old_device:/; }
+    Envmaker::OverlayState::write_json("$f->{state}/applied.json", $prior);
+
+    local %ENV = %{$f->{env}};
+    local *Envmaker::OverlayState::_filesystem_context = sub { { boot_id => $boot, devices => { $device => $uuid } } };
+    my $preview = sub { Envmaker::OverlayState->new(mode => 'inspect')->rebind_device($old_device, $_[0], 1); };
+    ok(!eval { $preview->($boot); 1 }, 'operator-supplied UUID must match the mounted filesystem');
+    like($@, qr/Managed target ancestor was replaced/, 'wrong UUID preserves the recorded identities');
+    my $previewed = $preview->($uuid);
+    is($previewed->{rebound}, scalar keys %{$prior->{ancestors}}, 'preview reports the directories to rebind');
+    is_deeply(receipt($f), $prior, 'preview preserves the old receipt');
+
+    rename($path, "$f->{base}/saved-link") or die $!;
+    write_file($path, 'replacement');
+    ok(!eval { $preview->($uuid); 1 }, 'rebind refuses a replaced managed link');
+    like($@, qr/Target conflict; preserving replacement/, 'replacement reaches the normal target guard');
+    is(read_file($path), 'replacement', 'replacement is preserved');
+    rename($path, "$f->{base}/replacement") or die $!;
+    rename("$f->{base}/saved-link", $path) or die $!;
+
+    my $rebound = Envmaker::OverlayState->new(mode => 'recovery')->rebind_device($old_device, $uuid, 0);
+    is($rebound->{rebound}, $previewed->{rebound}, 'mutation rebinds the previewed directory records');
+    is_deeply(Envmaker::TargetGuard::read_json($rebound->{previous_receipt}), $prior, 'original receipt is archived');
+    is_deeply(receipt($f)->{ancestors_filesystem}, { boot_id => $boot, devices => { $device => $uuid } },
+        'rebinding adds the verified filesystem identity');
+    is(receipt($f)->{generation}, $prior->{generation}, 'rebinding keeps the same generation');
+    is(readlink($path), $prior->{links}{$target}, 'rebinding preserves literal managed link text');
+    is(Envmaker::OverlayState->new(mode => 'recovery')->rebind_device($old_device, $uuid, 0)->{rebound}, 0,
+        'retry after a successful rebind is a no-op');
+};
+
+case_test 'recovery checks persisted filesystem identity after a reboot' => sub {
+    my $f = fixture();
+    my $target = '.config/settings/example';
+    write_file("$f->{generic}/common/pkg/$target", 'source');
+    my ($ok, undef, $error) = driver($f, 'apply', 'before-stow');
+    ok(!$ok && $error =~ /Injected before-stow failure/, 'operation stopped with its Stow intent recorded');
+    my $journal_path = "$f->{state}/pending.json";
+    my $pending = Envmaker::TargetGuard::read_json($journal_path);
+    my ($device) = stat $f->{home};
+    my $old_device = $device + 1;
+    my $uuid = '00000000-0000-4000-8000-000000000001';
+    my $old_boot = '00000000-0000-4000-8000-000000000002';
+    my $new_boot = '00000000-0000-4000-8000-000000000003';
+    for my $identity (values %{$pending->{parents_before}}) { $identity =~ s/^\d+:/$old_device:/; }
+    $pending->{parents_before_filesystem} = { boot_id => $old_boot, devices => { $old_device => $uuid } };
+    Envmaker::OverlayState::write_json($journal_path, $pending);
+
+    local %ENV = %{$f->{env}};
+    local *Envmaker::OverlayState::_filesystem_context = sub { { boot_id => $new_boot, devices => { $device => $uuid } } };
+    ok(!eval { Envmaker::OverlayState->new(mode => 'inspect')->rebind_device($old_device, $uuid, 1); 1 },
+        'receipt rebinding refuses a pending generation');
+    like($@, qr/Unfinished stack operation/, 'pending transaction remains protected');
+    my $runtime = load_stow("/opt/stow-$version/bin/stow", $version);
+    my $resumed = Envmaker::OverlayState->new(mode => 'recovery', runtime => $runtime)->recover('resume');
+    is($resumed->{recovered}, 'resume', 'normal recovery resumes the renumbered filesystem');
+    is(read_file("$f->{home}/$target"), 'source', 'resume installs the expected link');
+    is_deeply(receipt($f)->{ancestors_filesystem}, { boot_id => $new_boot, devices => { $device => $uuid } },
+        'recovery publishes the current filesystem identity');
 };
 
 case_test 'replaced home entries and directory ancestors are preserved' => sub {
@@ -607,7 +722,7 @@ case_test 'failure injection, retained evidence and resume/restore' => sub {
             ok(!$ok, "$failure is reported as failure");
             ok(!-e "$f->{home}/failure-hooks", 'failed apply never runs hooks');
             ok(-f "$f->{state}/pending.json", 'pending journal retained');
-            my $pending = Dotfiletracker::TargetGuard::read_json("$f->{state}/pending.json");
+            my $pending = Envmaker::TargetGuard::read_json("$f->{state}/pending.json");
             ok($pending->{old}{generation} eq $old->{generation}, 'old generation recorded');
             my ($blocked, undef, $diagnostic) = driver($f, 'apply');
             ok(!$blocked, 'new apply blocked by pending operation');
@@ -667,8 +782,8 @@ case_test 'preview and source/control protections make no persistent plan change
     ok($ok, 'overlay preview succeeds') or diag($err);
     my $preview = JSON::PP->new->utf8->decode($out);
     ok(!$preview->{stow_simulation}, 'preview does not claim a real Stow simulation');
-    ok(!-e $f->{state} && !-e "$f->{home}/.dotfiletracker-lock" && !-e "$f->{home}/.setting", 'preview creates no lock, state, generation or home link');
-    for my $target ('.dotfiletracker-lock', '.dotfiletracker-owner.json', '.config/dotfiletracker/config', '.local/state/dotfiletracker/entry') {
+    ok(!-e $f->{state} && !-e "$f->{home}/.envmaker-lock" && !-e "$f->{home}/.setting", 'preview creates no lock, state, generation or home link');
+    for my $target ('.envmaker-lock', '.envmaker-owner.json', '.dotfiletracker-lock', '.dotfiletracker-owner.json', '.config/envmaker/config', '.local/state/envmaker/entry') {
         my $f = fixture();
         write_file("$f->{generic}/common/pkg/$target", 'source');
         my ($ok, undef, $err) = driver($f, 'apply');
@@ -686,18 +801,18 @@ case_test 'preview and source/control protections make no persistent plan change
     my $home_source = fixture();
     make_path("$home_source->{home}/parts", "$home_source->{home}/common/pkg");
     write_file("$home_source->{home}/common/pkg/.setting", 'source');
-    write_file("$home_source->{home}/.config/dotfiletracker/config", "source.home=$home_source->{home}\n");
+    write_file("$home_source->{home}/.config/envmaker/config", "source.home=$home_source->{home}\n");
     my ($home_ok, undef, $home_err) = driver($home_source, 'apply');
     ok(!$home_ok && $home_err =~ /overlaps a registered source/, 'source containing HOME is rejected before guard creation');
-    ok(!-e "$home_source->{home}/.dotfiletracker-lock" && !-e "$home_source->{home}/.dotfiletracker-owner.json", 'guard metadata never lands in a registered source');
+    ok(!-e "$home_source->{home}/.envmaker-lock" && !-e "$home_source->{home}/.envmaker-owner.json", 'guard metadata never lands in a registered source');
     my $roles = fixture();
     local %ENV = %{$roles->{env}};
-    my $readonly = Dotfiletracker::OverlayState->new(mode => 'inspect');
+    my $readonly = Envmaker::OverlayState->new(mode => 'inspect');
     eval { $readonly->delete_applied; };
     like($@, qr/guard role/, 'read-only API object cannot delete under a shared lock');
     eval { $readonly->recover('restore'); };
     like($@, qr/guard role/, 'read-only API object cannot restore under a shared lock');
-    ok(!-e "$roles->{home}/.dotfiletracker-lock", 'role refusal occurs before lock creation');
+    ok(!-e "$roles->{home}/.envmaker-lock", 'role refusal occurs before lock creation');
 };
 
 case_test 'real Stow failures retain logs and recovery preserves unowned replacements' => sub {
@@ -706,7 +821,7 @@ case_test 'real Stow failures retain logs and recovery preserves unowned replace
     my ($ok, undef, $err) = driver($f, 'apply', 'stow-conflict');
     ok(!$ok, 'real Stow conflict fails the operation');
     like($err, qr/Stow transition failed/, 'failure points to retained logs');
-    my $pending = Dotfiletracker::TargetGuard::read_json("$f->{state}/pending.json");
+    my $pending = Envmaker::TargetGuard::read_json("$f->{state}/pending.json");
     is($pending->{phase}, 'stow-failed', 'failed execution is not recorded as a success');
     ok($pending->{runs}[-1]{exit_status}, 'actual nonzero subprocess status recorded');
     ok($pending->{runs}[-1]{pid} && -f $pending->{runs}[-1]{stderr}, 'PID and separate stderr log retained');
@@ -726,7 +841,7 @@ case_test 'durable intent closes the claim/pending publication gap' => sub {
         write_file("$f->{generic}/common/pkg/.setting", 'source');
         my ($ok) = driver($f, 'apply', 'journal');
         ok(!$ok && !-e "$f->{state}/pending.json", 'injected crash before pending publication');
-        my $owner = Dotfiletracker::TargetGuard::read_json("$f->{home}/.dotfiletracker-owner.json");
+        my $owner = Envmaker::TargetGuard::read_json("$f->{home}/.envmaker-owner.json");
         ok($owner->{intent}, 'target ownership records durable operation intent');
         my ($fresh, undef, $err) = driver($f, 'apply');
         ok(!$fresh && $err =~ /Unfinished/, 'missing pending file does not permit fresh adoption');
@@ -832,16 +947,16 @@ case_test 'delete recovery and recorded live subprocess refusal' => sub {
     apply_ok($f) or return;
     write_file("$f->{personal}/common/pkg/.setting", 'new');
     driver($f, 'apply', 'after-stow');
-    my $journal = Dotfiletracker::TargetGuard::read_json("$f->{state}/pending.json");
+    my $journal = Envmaker::TargetGuard::read_json("$f->{state}/pending.json");
     $journal->{runs}[-1]{pid} = $$;
     $journal->{runs}[-1]{exit_status} = undef;
-    Dotfiletracker::OverlayState::write_json("$f->{state}/pending.json", $journal);
+    Envmaker::OverlayState::write_json("$f->{state}/pending.json", $journal);
     my $before = readlink "$f->{home}/.setting";
     my ($ok, undef, $err) = run($f, 'bash', "$repo/envmaker.sh", 'recover', 'resume');
     ok(!$ok && $err =~ /Recorded Stow process is still live/, 'recovery verifies recorded process and never forces a live PID');
     is(readlink("$f->{home}/.setting"), $before, 'live-PID refusal leaves home links unchanged');
     $journal->{runs}[-1]{exit_status} = 0;
-    Dotfiletracker::OverlayState::write_json("$f->{state}/pending.json", $journal);
+    Envmaker::OverlayState::write_json("$f->{state}/pending.json", $journal);
     recover_ok($f, 'restore');
 };
 
@@ -860,9 +975,9 @@ case_test 'forged inherited descriptors cannot bypass the shared guard' => sub {
     ok(!$private && $diagnostic =~ /not private to its owner/, 'active state permission changes fail closed');
     chmod 0700, $f->{state} or die $!;
     my $special = fixture();
-    POSIX::mkfifo("$special->{home}/.dotfiletracker-lock", 0600) == 0 or die $!;
+    POSIX::mkfifo("$special->{home}/.envmaker-lock", 0600) == 0 or die $!;
     local %ENV = %{$special->{env}};
-    eval { Dotfiletracker::TargetGuard->new(mode => 'inspect'); };
+    eval { Envmaker::TargetGuard->new(mode => 'inspect'); };
     like($@, qr/regular file/, 'special lock files are refused before a blocking open');
 };
 
@@ -882,7 +997,7 @@ case_test 'migration previews, direct and folded links, failures and rollback' =
                 my $old_text = readlink "$f->{home}/$old_path";
                 my ($preview, $out, $err) = driver($f, 'migration-preview');
                 ok($preview, 'migration preview accepts exact direct/folded links') or diag($err);
-                ok(!-e $f->{state} && !-e "$f->{home}/.dotfiletracker-lock", 'preview creates no persistent metadata');
+                ok(!-e $f->{state} && !-e "$f->{home}/.envmaker-lock", 'preview creates no persistent metadata');
                 is(readlink("$f->{home}/$old_path"), $old_text, 'preview leaves legacy link unchanged');
                 my ($ok, $result, $error) = driver($f, 'migrate', $failure);
                 if ($failure) {
@@ -941,7 +1056,7 @@ case_test 'source-local hook order warnings and generation inspection without so
     for my $source (qw(generic personal)) {
         for my $name (qw(20-check 10-check)) {
             write_file("$f->{$source}/hooks/post-stow.d/$name", '#!/bin/sh' . "\n" .
-                'printf "%s:%s:%s:%s\\n" "$DOTFILETRACKER_SOURCE_ID" "${0##*/}" "$1" "$DOTFILES_DIR" >> "$HOME/hooks"' . "\n" .
+                'printf "%s:%s:%s:%s\\n" "$ENVMAKER_SOURCE_ID" "${0##*/}" "$1" "$DOTFILES_DIR" >> "$HOME/hooks"' . "\n" .
                 ($name eq '10-check' ? 'exit 7' : 'exit 0') . "\n");
             chmod 0755, "$f->{$source}/hooks/post-stow.d/$name";
         }
@@ -1033,7 +1148,7 @@ case_test 'public stack apply migration inspection deletion and utility destinat
         ok($preview, 'public operation preview') or diag($err, $out);
         my $report = eval { JSON::PP->new->utf8->decode($out) };
         ok($report && !$report->{stow_simulation}, 'preview JSON and explicit simulation boundary');
-        ok(!-e $f->{state} && !-e "$f->{home}/.dotfiletracker-lock", 'public preview leaves metadata absent');
+        ok(!-e $f->{state} && !-e "$f->{home}/.envmaker-lock", 'public preview leaves metadata absent');
         my ($applied, $json, $error) = run($f, 'bash', "$repo/envmaker.sh", '--verbose', '--yes', @action);
         ok($applied, "public $first succeeds") or diag($error, $json);
         like($error, qr/Stow transition:/, 'verbose mode reports controlled transition commands on stderr');
@@ -1051,7 +1166,7 @@ case_test 'public stack apply migration inspection deletion and utility destinat
         ok($delete && !-l "$f->{home}/.setting", 'both public delete entrypoints use retained inventory');
         rename "$f->{generic}-gone", $f->{generic} or die $!;
         rename "$f->{personal}-gone", $f->{personal} or die $!;
-        write_file("$f->{home}/.config/dotfiletracker/config", "dotfiles_dir=$f->{generic}\n");
+        write_file("$f->{home}/.config/envmaker/config", "dotfiles_dir=$f->{generic}\n");
         my ($legacy) = run($f, 'bash', "$repo/envmaker.sh", '--yes', 'execstow', 'stow');
         my ($legacy_ls, $legacy_listing) = run($f, 'bash', "$repo/envmaker.sh", 'ls');
         ok($legacy && $legacy_ls && $legacy_listing =~ /\.setting/, 'released stack ownership does not hide later legacy inspection');
@@ -1085,7 +1200,7 @@ case_test 'public stack apply migration inspection deletion and utility destinat
     my ($preview) = run($mutating, 'bash', "$repo/envmaker.sh", '--dry-run', 'execstow', 'restow');
     ok($preview, 'public preview runs trusted discovery');
     is(read_file("$mutating->{home}/rule-preview-effect"), 'rule', 'trusted mutating rule runs exactly once during preview');
-    ok(!-e $mutating->{state} && !-e "$mutating->{home}/.dotfiletracker-lock" && !-l "$mutating->{home}/.rule", 'wrapper still creates no persistent state or home link');
+    ok(!-e $mutating->{state} && !-e "$mutating->{home}/.envmaker-lock" && !-l "$mutating->{home}/.rule", 'wrapper still creates no persistent state or home link');
 };
 
 case_test 'fork application preserves generic status and whole-file inheritance' => sub {
@@ -1111,7 +1226,7 @@ case_test 'fork application preserves generic status and whole-file inheritance'
         my (undef, $after) = run($f, 'git', '-C', $f->{generic}, 'status', '--porcelain');
         is($after, $before, 'apply preserves generic Git status');
         is(read_file("$f->{generic}/common/original/.setting"), $lower, 'apply preserves generic bytes');
-        is(Dotfiletracker::TargetGuard::read_json("$f->{state}/manifests/" . receipt($f)->{generation} . '.json')->{targets}[0]{owner}{source_id}, 'personal', 'equal bytes do not change owner');
+        is(Envmaker::TargetGuard::read_json("$f->{state}/manifests/" . receipt($f)->{generation} . '.json')->{targets}[0]{owner}{source_id}, 'personal', 'equal bytes do not change owner');
     }
     unlink "$f->{personal}/common/different-package/.setting" or die $!;
     apply_ok($f);
@@ -1170,7 +1285,7 @@ case_test 'every command entry reuses inherited EX and rejects missing or forged
                 my ($failed) = driver($f, 'apply', 'after-stow');
                 ok(!$failed, 'pending recovery operation prepared');
             }
-            write_file("$f->{home}/.config/dotfiletracker/config", "dotfiles_dir=$f->{generic}\n") if $entry =~ /^legacy-/;
+            write_file("$f->{home}/.config/envmaker/config", "dotfiles_dir=$f->{generic}\n") if $entry =~ /^legacy-/;
             my %commands = (
                 detect => [$perl, "$repo/bin/overlay_command.pl", '-', '-', 'detect'],
                 ls => ['bash', "$repo/envmaker.sh", 'ls'],
@@ -1202,7 +1317,7 @@ case_test 'every command entry reuses inherited EX and rejects missing or forged
             }
             ok(!$probe->{independent_shared} && $probe->{probe_error} =~ /lock is held/, "$entry never downgrades or releases parent EX");
             if ($inherit eq 'valid' && $entry eq 'migrate') {
-                my $owner = Dotfiletracker::TargetGuard::read_json("$f->{home}/.dotfiletracker-owner.json");
+                my $owner = Envmaker::TargetGuard::read_json("$f->{home}/.envmaker-owner.json");
                 ok($owner->{protected} && $owner->{owner_state} eq $f->{state}, 'parent finish preserves nested migration ownership publication');
             }
         }
@@ -1218,7 +1333,7 @@ case_test 'target lock contention, process identity and a removed-guard negative
         if (!$pid) {
             close $ready_read; close $release_write;
             local %ENV = %{$f->{env}};
-            my $guard = $enabled ? Dotfiletracker::TargetGuard->new(mode => 'legacy') : undef;
+            my $guard = $enabled ? Envmaker::TargetGuard->new(mode => 'legacy') : undef;
             print {$ready_write} 'R'; close $ready_write;
             local $SIG{ALRM} = sub { POSIX::_exit(124) }; alarm 15;
             read($release_read, my $go, 1); close $release_read;
@@ -1232,7 +1347,7 @@ case_test 'target lock contention, process identity and a removed-guard negative
         my ($ok, undef, $err) = run($f, $perl, "$repo/bin/mutation_guard.pl", 'run', 'legacy', '--', 'true');
         if ($enabled) {
             ok(!$ok && $err =~ /lock is held/, 'different XDG state cannot bypass held target lock');
-            is(Dotfiletracker::TargetGuard::read_json("$f->{home}/.dotfiletracker-owner.json")->{holder}{pid}, $pid, 'record identifies the live lock holder');
+            is(Envmaker::TargetGuard::read_json("$f->{home}/.envmaker-owner.json")->{holder}{pid}, $pid, 'record identifies the live lock holder');
         } else { ok($ok, 'negative control: removing the guard allows the overlapping operation'); }
         print {$release_write} 'G'; close $release_write;
         waitpid($pid, 0); is($?, 0, 'owned lock-holder process released and reaped'); alarm 0;

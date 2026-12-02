@@ -4,7 +4,7 @@ use warnings;
 use File::Basename ();
 use lib File::Basename::dirname(__FILE__);
 use JSON::PP;
-use Dotfiletracker::StowRuntime qw(load_stow);
+use Envmaker::StowRuntime qw(load_stow);
 
 if (@ARGV == 1 && ($ARGV[0] eq '--help' || $ARGV[0] eq '-h')) {
     print "Usage: stow_probe.pl STOW_EXEC EXPECTED_VERSION\nRead-only probe; use bin/stow_bridge.sh to select Stow's interpreter.\n";

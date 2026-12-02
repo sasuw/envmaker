@@ -9,7 +9,9 @@ fail before running a suite; deletion never falls back to filesystem paths.
 
 ## Running suites
 
-From the repository root, run the suites without startup-file injection:
+From the repository root, run checks that cover the changed behavior and its
+consumers. Include relevant failure cases. For prose-only changes, check the
+affected content and links. Run suites without startup-file injection:
 
 ```bash
 env -u BASH_ENV -u ENV bash tests/init_repo_regression.sh
@@ -17,10 +19,19 @@ env -u BASH_ENV -u ENV bash tests/envmaker_regression.sh test_backup_scan_recurs
 python3 -I tests/fixture_lifecycle_test.py
 ```
 
-The main regression suite accepts named test functions. With no arguments it
-also runs the other Bash suites, the Perl overlay suites, and the lifecycle
-regressions. `scripts/check_public.sh` runs `tests/public_smoke.py` and then
-`tests/envmaker_regression.sh`.
+The main regression suite accepts named test functions, or
+`--section legacy-links` for the legacy `ls`/`del` link inventory cases
+(`tests/pty_confirm.py` answers their interactive confirmation through a
+pseudo-terminal, and `tests/LegacyLinksFault.pm`, loaded through `PERL5OPT`,
+injects one-shot I/O errors and directory swaps into the scan). The mount case
+needs an unprivileged bubblewrap sandbox (`bwrap`, with only `/usr`, `/etc`, the
+repository and the fixture root bound, and its own `/dev`, `/proc` and `/tmp`)
+or an unprivileged mount namespace (`unshare -r -m`). Where the host allows
+neither it prints `SKIP`, and the runner counts it as skipped, never as passed.
+With no arguments it also runs the source registry, initialization, shell
+utility, Perl overlay, name migration, and fixture lifecycle suites. In the
+exported tree, `scripts/check_public.sh` runs `tests/public_smoke.py` and then
+the full `tests/envmaker_regression.sh` suite.
 
 ## Cleanup and diagnosis
 

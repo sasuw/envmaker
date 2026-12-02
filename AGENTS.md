@@ -7,10 +7,10 @@ every affected CLI entry point, including deletion, migration and recovery.
 
 Before changes, a contributor reads `README.md` and the related references
 under `docs/`. A contributor runs `python3 -I scripts/scan_public.py --root .`
-and `bash scripts/check_public.sh`. Runtime tests use a temporary HOME and XDG
-directories; a contributor never applies test dotfiles to a real home.
-Prerequisites are described in `docs/prerequisites.md`; tests never install
-packages or use privileges.
+before committing and uses `docs/testing.md` to choose checks for the affected
+behavior. The full validation command is `bash scripts/check_public.sh`.
+Contributors run runtime tests with a temporary HOME and XDG directories. Prerequisites are in
+`docs/prerequisites.md`. Tests run without package installation or privileges.
 
 `AGENTS.md` and `.public-agent-template.md` are generated from the same public
 template. A maintainer changes that template at its source and regenerates

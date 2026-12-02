@@ -21,8 +21,8 @@ fixture() {
     export HOME="$TEST_ROOT/$1/home"
     export XDG_CONFIG_HOME="$HOME/.config" XDG_STATE_HOME="$HOME/.local/state"
     export XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache" TERM=dumb
-    mkdir -p "$XDG_CONFIG_HOME/dotfiletracker"
-    CONFIG="$XDG_CONFIG_HOME/dotfiletracker/config"
+    mkdir -p "$XDG_CONFIG_HOME/envmaker"
+    CONFIG="$XDG_CONFIG_HOME/envmaker/config"
     GENERIC="$HOME/generic"
     PERSONAL="$HOME/personal space ü:=x"
     mkdir -p "$GENERIC/parts" "$GENERIC/common/a" "$PERSONAL/parts" "$PERSONAL/common/b"
@@ -81,6 +81,22 @@ test_registry_legacy_aliases_and_data() (
     reject '' dft_load_registry ''
     printf 'other=value\n' > "$CONFIG"
     reject '' dft_load_registry ''
+    # Default XDG_CONFIG_HOME (unset) reads $HOME/.config/envmaker/config.
+    printf 'dotfiles_dir="%s"\n' "$GENERIC" > "$HOME/.config/envmaker/config"
+    (
+        unset XDG_CONFIG_HOME
+        dft_load_registry ''
+        [[ "$DFT_MODE" == legacy && "$DFT_LEGACY_ROOT" == "$GENERIC" ]] || fail 'unset XDG_CONFIG_HOME default config'
+    )
+    # Custom XDG_CONFIG_HOME outside HOME reads $XDG_CONFIG_HOME/envmaker/config.
+    local custom_xdg="$TEST_ROOT/legacy/outside-xdg-config"
+    mkdir -p "$custom_xdg/envmaker"
+    printf 'source.personal="%s"\n' "$PERSONAL" > "$custom_xdg/envmaker/config"
+    (
+        export XDG_CONFIG_HOME="$custom_xdg"
+        dft_load_registry ''
+        [[ "$DFT_MODE" == stack && "${DFT_SOURCE_IDS[*]}" == personal ]] || fail 'custom XDG_CONFIG_HOME outside HOME'
+    )
 )
 
 test_registry_rejects_ambiguous_inputs() (
@@ -184,7 +200,7 @@ test_source_local_discovery_combinations() (
                         [[ "$state" != active ]] || result=0
                         # The fixture expands its own rule context at runtime.
                         # shellcheck disable=SC2016
-                        printf '#!/bin/sh\nprintf "%%s|%%s|%%s\\n" "$DOTFILES_DIR" "$DOTFILETRACKER_SOURCE_ID" "$PWD" >> "$DISCOVERY_LOG"\nexit %s\n' "$result" > "$rule"
+                        printf '#!/bin/sh\nprintf "%%s|%%s|%%s\\n" "$DOTFILES_DIR" "$ENVMAKER_SOURCE_ID" "$PWD" >> "$DISCOVERY_LOG"\nexit %s\n' "$result" > "$rule"
                         chmod 0644 "$rule"
                         [[ "$state" == nonexec ]] || chmod +x "$rule"
                     fi
@@ -308,6 +324,199 @@ test_selector_value_failure_model() (
             [[ "$output" != *"/parts"* ]] || fail "selector value $(printf '%q' "$value") selected: $output"
         fi
     done
+)
+
+# Print the selected parts/<group> children in selection order, one per line,
+# for legacy (`--dotfiles-dir`) or stack (`--source`) listdirs.
+# CHILD_BASHOPTS reaches envmaker as BASHOPTS; this shell's own is read-only.
+selected_group_children() {
+    local mode="$1" group="$2" output line
+    if [[ "$mode" == legacy ]]; then
+        output=$(env BASHOPTS="${CHILD_BASHOPTS-}" bash "$REPO_ROOT/envmaker.sh" --dotfiles-dir "$GENERIC" listdirs) || return 1
+    else
+        output=$(env BASHOPTS="${CHILD_BASHOPTS-}" bash "$REPO_ROOT/envmaker.sh" --source "generic=$GENERIC" listdirs) || return 1
+    fi
+    while IFS= read -r line; do
+        case "$line" in
+            *"$GENERIC/parts/$group/"*) printf '%s\n' "${line##*/parts/"$group"/}" ;;
+        esac
+    done <<< "$output"
+}
+
+# Create parts/<group>/<child>/pkg with one inert file per child. Fixture
+# names must stay distinct on case-insensitive volumes (macOS APFS), where
+# `a_or_b` and `a_OR_b` would be one directory.
+selector_children() {
+    local group="$1" child folded
+    shift
+    folded=$(printf '%s\n' "$@" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C sort | LC_ALL=C uniq -d)
+    [[ -z "$folded" ]] || fail "fixture names collide after case folding: $folded"
+    for child in "$@"; do
+        mkdir -p "$GENERIC/parts/$group/$child/pkg"
+        printf '%s\n' "$child" > "$GENERIC/parts/$group/$child/pkg/.dft52-$child"
+    done
+}
+
+# A selector value must not differ only in case from a direct child of its
+# group: on a case-insensitive volume the direct lookup parts/<group>/<value>
+# would find that child, so `Laptop` would also select `laptop`.
+selector_values_case_audit() {
+    local group="$1" value child folded_value folded_child
+    shift
+    for value in "$@"; do
+        folded_value=$(printf '%s' "$value" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+        for child in "$GENERIC/parts/$group"/*/; do
+            child=${child%/}
+            child=${child##*/}
+            folded_child=$(printf '%s' "$child" | LC_ALL=C tr '[:upper:]' '[:lower:]')
+            [[ "$child" == "$value" || "$folded_child" != "$folded_value" ]] \
+                || fail "selector value $value differs only in case from the direct child $child"
+        done
+    done
+}
+
+# A fake `hostname` that prints $SELECTOR_VALUE.
+selector_hostname() {
+    mkdir -p "$HOME/bin"
+    # shellcheck disable=SC2016 # Expanded by the fake hostname.
+    printf '#!/bin/sh\nprintf "%%s\\n" "$SELECTOR_VALUE"\n' > "$HOME/bin/hostname"
+    chmod +x "$HOME/bin/hostname"
+}
+
+# An alternative directory lists values separated by `_OR_` or a bare `OR`.
+# It is selected when one listed value equals the selector value exactly:
+# never by prefix or suffix, also for a middle component, for every matching
+# directory in byte order, and before the value's own directory. Separators
+# and values are case-sensitive, also with Bash case options inherited
+# through BASHOPTS.
+test_selector_or_alternatives_exact_components() (
+    fixture selector-or
+    mkdir -p "$HOME/caller"
+    cd "$HOME/caller"
+    selector_hostname
+    selector_children hostname laptop work laptop2ORwork workORxlaptop aORlaptopORb laptopORwork ZORlaptop \
+        b_OR_laptop laptoporhome laptop_or_x Office_OR_y
+    # Expected selection per value, in order; `-` is the empty set.
+    local cases=(
+        'laptop:ZORlaptop aORlaptopORb b_OR_laptop laptopORwork laptop'
+        'work:laptop2ORwork laptopORwork workORxlaptop work'
+        'laptop2:laptop2ORwork'
+        'xlaptop:workORxlaptop'
+        'a:aORlaptopORb'
+        'b:aORlaptopORb b_OR_laptop'
+        'b_:-'
+        'Office:Office_OR_y'
+        'office:-'
+        'y:Office_OR_y'
+        'x:-'
+        'laptoporhome:laptoporhome'
+        'home:-'
+        'lap:-'
+        'nomatch:-'
+    )
+    local entry value expected actual mode locale_name locales bashopts values=()
+    for entry in "${cases[@]}"; do values+=("${entry%%:*}"); done
+    selector_values_case_audit hostname "${values[@]}"
+    # A collating locale must not change the byte order of the selection.
+    locale_name=C
+    locales=$(locale -a 2>/dev/null) || locales=''
+    if [[ $'\n'"$locales"$'\n' == *$'\n'en_US.utf8$'\n'* ]]; then locale_name=en_US.UTF-8; fi
+    for entry in "${cases[@]}"; do
+        value=${entry%%:*}
+        expected=${entry#*:}
+        [[ "$expected" != - ]] || expected=''
+        for mode in legacy stack; do
+            for bashopts in '' nocasematch:nocaseglob; do
+                actual=$(SELECTOR_VALUE="$value" PATH="$HOME/bin:$PATH" LC_ALL="$locale_name" CHILD_BASHOPTS="$bashopts" \
+                    selected_group_children "$mode" hostname) || fail "$mode listdirs failed for $value"
+                actual=$(printf '%s' "$actual" | tr '\n' ' ')
+                [[ "${actual% }" == "$expected" ]] \
+                    || fail "$mode $value (BASHOPTS=$bashopts) selected '${actual% }', expected '$expected'"
+            done
+        done
+    done
+
+    # The same selection feeds legacy execstow and stack planning.
+    output=$(SELECTOR_VALUE=laptop PATH="$HOME/bin:$PATH" bash "$REPO_ROOT/envmaker.sh" --dotfiles-dir "$GENERIC" --dry-run execstow restow 2>&1) \
+        || fail "legacy execstow failed: $output"
+    contains "$output" $'\nhostname: ZORlaptop, aORlaptopORb, b_OR_laptop, laptopORwork, laptop\n'
+    output=$(SELECTOR_VALUE=laptop PATH="$HOME/bin:$PATH" bash "$REPO_ROOT/envmaker.sh" --source "generic=$GENERIC" plan 2>/dev/null) || fail 'stack plan failed'
+    for child in ZORlaptop aORlaptopORb b_OR_laptop laptopORwork laptop; do
+        contains "$output" "$GENERIC/parts/hostname/$child/pkg"
+    done
+    for child in laptop2ORwork workORxlaptop work laptoporhome laptop_or_x Office_OR_y; do
+        [[ "$output" != *"$GENERIC/parts/hostname/$child/pkg"* ]] || fail "stack plan selected $child"
+    done
+    [[ ! -e "$XDG_STATE_HOME" ]] || fail 'dry runs must not create state'
+    if compgen -G "$HOME/.dft52-*" >/dev/null; then fail 'dry runs must not link into the fixture home'; fi
+)
+
+# `bsd_OR_macos` keeps working: `_OR_` is one separator, so the listed values
+# are `bsd` and `macos`, never `bsd_` and `_macos`.
+test_selector_or_ostype_bsd_macos() (
+    fixture selector-ostype
+    mkdir -p "$HOME/caller"
+    cd "$HOME/caller"
+    selector_children ostype bsd_OR_macos linux
+    local entry ostype_value expected actual mode
+    for entry in 'freebsd:bsd_OR_macos' 'darwin:bsd_OR_macos' 'linux-gnu:linux'; do
+        ostype_value=${entry%%:*}
+        expected=${entry#*:}
+        for mode in legacy stack; do
+            actual=$(OSTYPE="$ostype_value" selected_group_children "$mode" ostype) \
+                || fail "$mode listdirs failed for OSTYPE=$ostype_value"
+            actual=$(printf '%s' "$actual" | tr '\n' ' ')
+            [[ "${actual% }" == "$expected" ]] || fail "$mode OSTYPE=$ostype_value selected '${actual% }', expected '$expected'"
+        done
+    done
+)
+
+# A failed listing of the alternatives fails discovery for every caller and
+# never yields a partial selection: an applied alternative stays linked.
+test_selector_or_listing_failure_fails_discovery() (
+    fixture selector-or-failure
+    mkdir -p "$HOME/caller" "$HOME/fail-sort" "$HOME/fail-find"
+    cd "$HOME/caller"
+    selector_hostname
+    selector_children hostname test test_OR_other test_OR_second
+    local real_sort real_find injection command output rc content args link="$HOME/.dft52-test_OR_other"
+    real_sort=$(command -v sort)
+    real_find=$(command -v find)
+    # Intentional failure injection, limited to this fixture's PATH: sort fails
+    # for -z; find prints one valid candidate for the alternatives, then fails.
+    # shellcheck disable=SC2016 # Expanded by the fake sort.
+    printf '#!/bin/sh\nfor arg do [ "$arg" = -z ] && { echo "injected sort failure" >&2; exit 42; }; done\nexec "%s" "$@"\n' \
+        "$real_sort" > "$HOME/fail-sort/sort"
+    # shellcheck disable=SC2016 # Expanded by the fake find.
+    printf '#!/bin/sh\nfor arg do\n  if [ "$arg" = "*OR*" ]; then\n    printf "%%s\\000" "${1%%/}/test_OR_other"\n    echo "injected find failure" >&2\n    exit 41\n  fi\ndone\nexec "%s" "$@"\n' \
+        "$real_find" > "$HOME/fail-find/find"
+    chmod +x "$HOME/fail-sort/sort" "$HOME/fail-find/find"
+    printf 'source.generic=%s\n' "$GENERIC" > "$CONFIG"
+
+    # Legacy commands and migration run first: once the stack owns the target,
+    # both are refused before discovery. `apply` is the healthy stack restow
+    # that links the alternative the later failing commands must preserve.
+    for command in 'legacy listdirs' 'legacy --dry-run execstow restow' 'stack --dry-run migrate --from generic' \
+        apply 'stack listdirs' 'stack plan' 'stack --dry-run execstow restow' 'stack execstow restow'; do
+        if [[ "$command" == apply ]]; then
+            output=$(SELECTOR_VALUE=test PATH="$HOME/bin:$PATH" bash "$REPO_ROOT/envmaker.sh" execstow restow 2>&1) \
+                || fail "healthy stack restow failed: $output"
+            [[ -L "$link" ]] || fail 'healthy stack restow must link the alternative'
+            continue
+        fi
+        read -r -a args <<< "${command#* }"
+        if [[ "$command" == legacy* ]]; then args=(--dotfiles-dir "$GENERIC" "${args[@]}"); fi
+        for injection in fail-sort fail-find; do
+            rc=0
+            output=$(SELECTOR_VALUE=test PATH="$HOME/$injection:$HOME/bin:$PATH" \
+                bash "$REPO_ROOT/envmaker.sh" "${args[@]}" 2>&1) || rc=$?
+            [[ $rc -ne 0 ]] || fail "$injection: $command succeeded with an incomplete selection: $output"
+            contains "$output" 'Cannot list the alternative directories'
+        done
+    done
+    [[ -L "$link" ]] || fail 'the applied alternative must stay linked'
+    content=$(cat "$link")
+    [[ "$content" == test_OR_other ]] || fail 'the link must still reach the source file'
 )
 
 selector_discovery() (
@@ -514,6 +723,8 @@ if [[ $# -eq 0 ]]; then
     set -- test_registry_order_and_overrides test_registry_legacy_aliases_and_data \
         test_registry_rejects_ambiguous_inputs test_source_local_discovery_combinations \
         test_ruleless_parts_never_execute test_selector_value_failure_model \
+        test_selector_or_alternatives_exact_components test_selector_or_ostype_bsd_macos \
+        test_selector_or_listing_failure_fails_discovery \
         test_stack_public_dispatch test_write_destinations test_raw_candidate_inventory test_stow_module_discovery \
         test_source_id_ascii_and_locale_scope test_hostname_called_only_for_parts_hostname
 fi

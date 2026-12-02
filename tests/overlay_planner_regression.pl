@@ -13,7 +13,7 @@ use POSIX ();
 use Symbol qw(gensym);
 use Test::More;
 use lib dirname(dirname(abs_path(__FILE__))) . '/bin';
-use Dotfiletracker::OverlayPlanner qw(build_plan);
+use Envmaker::OverlayPlanner qw(build_plan);
 
 use lib dirname(abs_path(__FILE__));
 use FixtureLifecycle;
@@ -38,7 +38,7 @@ sub read_file {
 sub fixture {
     my $root = "$suite/" . ++$serial;
     my $home = "$root/home";
-    make_path("$home/.config/dotfiletracker", "$root/caller");
+    make_path("$home/.config/envmaker", "$root/caller");
     my %env = (%ENV, HOME => $home, XDG_CONFIG_HOME => "$home/.config",
         XDG_STATE_HOME => "$home/.local/state", XDG_DATA_HOME => "$home/.local/share",
         XDG_CACHE_HOME => "$home/.cache", TERM => 'dumb', GIT_CONFIG_NOSYSTEM => 1,
@@ -47,7 +47,7 @@ sub fixture {
     my $fixture = { root => $root, env => \%env, cwd => "$root/caller",
                     generic => "$root/generic", personal => "$root/personal space ü:=x" };
     for my $id (qw(generic personal)) { make_path("$fixture->{$id}/parts", "$fixture->{$id}/common"); }
-    write_file("$home/.config/dotfiletracker/config",
+    write_file("$home/.config/envmaker/config",
         "source.generic=$fixture->{generic}\nsource.personal=\"$fixture->{personal}\"\n");
     return $fixture;
 }
@@ -92,7 +92,7 @@ sub rejected {
     isnt($rc, 0, 'planning rejects invalid input');
     is($out, '', 'no partial JSON plan is published');
     like($err, $diagnostic, 'failure explains the rejected input');
-    ok(!-e "$fixture->{env}{XDG_STATE_HOME}/dotfiletracker", 'no persistent stack state created');
+    ok(!-e "$fixture->{env}{XDG_STATE_HOME}/envmaker", 'no persistent stack state created');
 }
 
 subtest 'source IDs use the exact ASCII alphabet independently of locale' => sub {
@@ -240,8 +240,8 @@ subtest 'source priority order, explicit removal and rule execution once' => sub
     for my $id (qw(generic personal)) {
         write_file("$f->{$id}/parts/feature/pkg/.rule-setting", $id);
         write_file("$f->{$id}/rules/feature", '#!/bin/sh' . "\n" .
-            'printf "%s|%s|%s\n" "$DOTFILES_DIR" "$DOTFILETRACKER_SOURCE_ID" "$PWD" >> "$HOME/rule-marker"' . "\n" .
-            'test "$DOTFILETRACKER_SOURCE_ID" = generic' . "\n");
+            'printf "%s|%s|%s\n" "$DOTFILES_DIR" "$ENVMAKER_SOURCE_ID" "$PWD" >> "$HOME/rule-marker"' . "\n" .
+            'test "$ENVMAKER_SOURCE_ID" = generic' . "\n");
         chmod 0755, "$f->{$id}/rules/feature";
     }
     my $p = get_plan($f);

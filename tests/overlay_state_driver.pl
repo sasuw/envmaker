@@ -5,9 +5,9 @@ use Cwd qw(abs_path);
 use File::Basename qw(dirname);
 use File::Path qw(make_path);
 use lib dirname(dirname(abs_path(__FILE__))) . '/bin';
-use Dotfiletracker::OverlayPlanner;
-use Dotfiletracker::OverlayState;
-use Dotfiletracker::StowRuntime qw(load_stow);
+use Envmaker::OverlayPlanner;
+use Envmaker::OverlayState;
+use Envmaker::StowRuntime qw(load_stow);
 if (@ARGV == 1 && $ARGV[0] eq '--help') { print "Usage: overlay_state_driver.pl apply|delete [FAILPOINT]\nTest-only: requires an envmaker-state mktemp HOME marker.\n"; exit 0; }
 my $home = abs_path($ENV{HOME});
 defined $home && $home =~ m{/envmaker-state\.[^/]+/\d+/home$} && -f "$home/.overlay-state-test"
@@ -27,7 +27,7 @@ if ($action && $action =~ /^(?:external|internal)-worker$/) {
         open STDERR, '>', '/dev/null' or die $!;
         open my $pid_file, '>', "$base/background.pid" or die $!;
         print {$pid_file} "$$\n"; close $pid_file;
-        my @lock = stat "$home/.dotfiletracker-lock";
+        my @lock = stat "$home/.envmaker-lock";
         my @fds;
         if (opendir my $dh, '/dev/fd') {
             for my $fd (grep { /^\d+$/ } readdir $dh) {
@@ -57,31 +57,31 @@ if ($action && $action eq 'completion') {
     exec('bash', "$repo/util/add-zsh-completion.sh", @ARGV) or die $!;
 }
 if ($action && $action eq 'nested-preview') {
-    my ($verified) = Dotfiletracker::OverlayPlanner::capture($^X, "$repo/bin/mutation_guard.pl", 'verify', 'legacy-preview');
-    my ($detected, undef, $detect_error) = Dotfiletracker::OverlayPlanner::capture($^X, "$repo/bin/overlay_command.pl", '-', '-', 'detect');
+    my ($verified) = Envmaker::OverlayPlanner::capture($^X, "$repo/bin/mutation_guard.pl", 'verify', 'legacy-preview');
+    my ($detected, undef, $detect_error) = Envmaker::OverlayPlanner::capture($^X, "$repo/bin/overlay_command.pl", '-', '-', 'detect');
     my $shared;
     {
         local $ENV{DFT_GUARD_FD};
         delete $ENV{DFT_GUARD_FD};
-        ($shared) = Dotfiletracker::OverlayPlanner::capture($^X, "$repo/bin/mutation_guard.pl", 'run', 'legacy-preview', '--', 'true');
+        ($shared) = Envmaker::OverlayPlanner::capture($^X, "$repo/bin/mutation_guard.pl", 'run', 'legacy-preview', '--', 'true');
     }
     exit($verified && !$detected && !length($detect_error) && !$shared ? 0 : 1);
 }
 if ($action && $action eq 'entry-probe') {
     my (undef, $inherit, @command) = @ARGV;
-    my $guard = Dotfiletracker::TargetGuard->new(mode => 'recovery');
+    my $guard = Envmaker::TargetGuard->new(mode => 'recovery');
     local $ENV{DFT_GUARD_FD};
     if ($inherit eq 'missing') { delete $ENV{DFT_GUARD_FD}; }
     else { $ENV{DFT_GUARD_FD} = $inherit eq 'forged' ? 999 : $guard->inherited_fd; }
-    my ($ok, $output, $error) = Dotfiletracker::OverlayPlanner::capture(@command);
+    my ($ok, $output, $error) = Envmaker::OverlayPlanner::capture(@command);
     my ($shared, $probe_error);
     {
         local $ENV{DFT_GUARD_FD};
         delete $ENV{DFT_GUARD_FD};
-        ($shared, undef, $probe_error) = Dotfiletracker::OverlayPlanner::capture($^X, "$repo/bin/mutation_guard.pl", 'run', 'legacy-preview', '--', 'true');
+        ($shared, undef, $probe_error) = Envmaker::OverlayPlanner::capture($^X, "$repo/bin/mutation_guard.pl", 'run', 'legacy-preview', '--', 'true');
     }
     $guard->finish;
-    print Dotfiletracker::TargetGuard::json()->encode({ ok => $ok, output => $output, error => $error,
+    print Envmaker::TargetGuard::json()->encode({ ok => $ok, output => $output, error => $error,
         independent_shared => $shared, probe_error => $probe_error }), "\n";
     exit 0;
 }
@@ -97,8 +97,8 @@ my $inject = sub {
         # of the fixed production helper, so documented recovery is exercised.
         my $receipt = $state->{pending}{new};
         for my $entry (@{$state->{pending}{plan}{targets}}) {
-            my $target = Dotfiletracker::OverlayState::b($entry->{target});
-            $receipt->{links}{$entry->{target}} = Dotfiletracker::OverlayState::u(File::Spec->abs2rel(
+            my $target = Envmaker::OverlayState::b($entry->{target});
+            $receipt->{links}{$entry->{target}} = Envmaker::OverlayState::u(File::Spec->abs2rel(
                 "$state->{state}/stow/$receipt->{generation}/$target", dirname("$home/$target")));
         }
         $state->_journal('stow-complete');
@@ -107,7 +107,7 @@ my $inject = sub {
     if ($failure eq 'kill-after-stow' && $point eq 'after-stow') { kill 9, $$; die 'kill failed'; }
     if (($failure eq 'partial' || $failure eq 'stow-conflict') && $point eq 'before-stow') {
         my $entry = $state->{pending}{plan}{targets}[0];
-        my $target = Dotfiletracker::OverlayState::b($entry->{target});
+        my $target = Envmaker::OverlayState::b($entry->{target});
         my $path = "$home/$target";
         if ($failure eq 'partial') {
             unlink $path if -l $path;
@@ -123,19 +123,19 @@ my $inject = sub {
 };
 my @roots;
 if ($action eq 'apply' || $action eq 'migrate') {
-    my ($ok, $output, $error) = Dotfiletracker::OverlayPlanner::capture('bash', "$repo/tests/read_source_roots.sh");
+    my ($ok, $output, $error) = Envmaker::OverlayPlanner::capture('bash', "$repo/tests/read_source_roots.sh");
     $ok or die $error;
     @roots = split /\0/, $output;
 }
-my $state = Dotfiletracker::OverlayState->new(runtime => $runtime, inject => $inject, source_roots => \@roots,
+my $state = Envmaker::OverlayState->new(runtime => $runtime, inject => $inject, source_roots => \@roots,
     mode => $action =~ /preview|^ls$/ ? 'inspect' : 'stack');
 my $discover = sub {
-    my ($ok, $out, $err) = Dotfiletracker::OverlayPlanner::capture('bash', "$repo/envmaker.sh", 'plan');
+    my ($ok, $out, $err) = Envmaker::OverlayPlanner::capture('bash', "$repo/envmaker.sh", 'plan');
     $ok or die $err;
-    return Dotfiletracker::TargetGuard::json()->decode($out);
+    return Envmaker::TargetGuard::json()->decode($out);
 };
 my $result = $action eq 'delete' ? $state->delete_applied : $action eq 'preview'
     ? $state->preview($discover) : $action =~ /^migra/ ? $state->migrate($discover, 'generic', $action eq 'migration-preview')
     : $action eq 'ls' ? $state->inspect_applied : $action eq 'delete-preview' ? $state->preview_delete
     : $state->apply($discover, 'restow');
-print Dotfiletracker::TargetGuard::json()->encode($result), "\n";
+print Envmaker::TargetGuard::json()->encode($result), "\n";

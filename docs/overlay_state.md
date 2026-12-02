@@ -35,9 +35,9 @@ has run. Trusted discovery rules can still have side effects.
 
 The canonical home reserves these paths, independent of every XDG setting:
 
-- `.dotfiletracker-lock`: stable regular-file inode with a kernel `flock`.
-- `.dotfiletracker-owner.json`: atomically replaced ownership/holder record.
-- Other `.dotfiletracker-*` home targets are rejected to reserve metadata temps.
+- `.envmaker-lock`: stable regular-file inode with a kernel `flock`.
+- `.envmaker-owner.json`: atomically replaced ownership/holder record.
+- Other `.envmaker-*` and `.dotfiletracker-*` home targets are rejected to reserve metadata temps and legacy guard names.
 
 The lock file is never replaced, removed, or forcibly unlocked. The ownership
 record binds the target to a canonical state directory and records its holder
@@ -82,13 +82,13 @@ preserving a generation published by a nested completion reconciliation.
 ## Persistent layout
 
 The canonical state directory is
-`${XDG_STATE_HOME:-$HOME/.local/state}/dotfiletracker`. Its root must be private
+`${XDG_STATE_HOME:-$HOME/.local/state}/envmaker`. Its root must be private
 to its owner (`0700`); existing nonprivate state is rejected rather than chmodded.
 State/source overlap and targets inside source checkouts or the state/config
-paths needed to run dotfiletracker are rejected before state creation.
+paths needed to run envmaker are rejected before state creation.
 
 ```text
-dotfiletracker/
+envmaker/
   applied.json
   pending.json          # only while an operation is unfinished
   stow/generation_<32 lowercase hex digits>/
@@ -124,12 +124,16 @@ The backend acquires the target lock before invoking its discovery callback.
 It validates the current source roots, winning entry types/modes/link text and
 policy fingerprints. Home ownership uses recorded literal link text plus the
 generation location, never dereferenced content equality. Existing managed
-directory ancestors are checked by device/inode; symlinked ancestors and human
-file/link/directory replacements are preserved with a conflict diagnostic.
+directory ancestors are checked by inode and device. On Linux, where a device
+has an unambiguous filesystem UUID in `/dev/disk/by-uuid`, envmaker also records
+the UUID and the boot ID. A device number may change across boots when the UUID
+and inode still match. Receipts without a UUID for a directory retain the
+device/inode check. Symlinked ancestors and replacement files, links, and
+directories cause a conflict.
 
 Home link text follows Stow's target-root-relative construction, rather than
 the shortest relative path. With default state, a link under `.local/bin`
-therefore starts `../../.local/state/dotfiletracker/stow/`. The same construction
+therefore starts `../../.local/state/envmaker/stow/`. The same construction
 checks legacy direct/folded migration links, including source roots beneath
 HOME next to their targets. Generated-to-source links remain ordinary relative
 paths written and checked by the generator.
@@ -159,7 +163,9 @@ by design. Files are synced before metadata rename; Stow itself is not a
 filesystem transaction, and this is not a general power-loss/ACID guarantee.
 
 An unchanged selected target/owner/type/mode/link map and verified links is a
-link no-op; changes only to shadowed candidates do not rebuild it. Empty
+link no-op. Verification can refresh directory identities in `applied.json`
+without changing links or creating a generation. Changes only to shadowed
+candidates do not rebuild the generation. Empty
 effective plans remove old owned links without inventing an empty generation.
 Deletion uses the retained applied manifest, works with unavailable checkouts,
 and leaves an empty applied receipt. Old/new generations and logs are retained.
@@ -215,20 +221,38 @@ simulate-then-apply step. Only then does `resume` run the normal transition or
 No failed apply is automatically rerun. Recovery retains operation evidence and
 does not delete a generation, clear a live lock or signal a process.
 
+### Rebind a legacy receipt after device renumbering
+
+`recover rebind-device OLD_DEVICE FILESYSTEM_UUID` refreshes an applied receipt
+that predates UUID recording. Supply the decimal device number recorded before
+the reboot and the UUID independently verified for that same filesystem.
+`--dry-run recover rebind-device OLD_DEVICE FILESYSTEM_UUID` performs the same
+checks and reports how many directory records would change.
+
+Rebinding uses Linux filesystem UUID discovery and requires a settled
+generation. It checks the mounted filesystem UUID, the recorded inodes for
+active targets, the retained generation, and the literal text of every managed
+link. When `rebound` is greater than zero, a successful write archives
+the previous receipt as `operations/ID/previous-applied.json`, returns its path
+as `previous_receipt`, and updates the applied receipt. A verified retry with
+no remaining directory records to update returns `rebound: 0`. Rebinding
+requires no Stow installation or source checkout.
+
 ## Journal and receipt schema
 
 `pending.json` and `operations/ID/intent.json` use schema version 1:
 
-| Field                      | Meaning                                                                   |
-| -------------------------- | ------------------------------------------------------------------------- |
-| `id`, `pid`, `started`     | Operation identity, initiating PID and epoch start time                   |
-| `target_root`, `state_dir` | Canonical target/state binding                                            |
-| `old`, `new`               | Previous and intended applied receipts                                    |
-| `plan`                     | Frozen selection/provenance and filtering inputs                          |
-| `parents_before`           | Existing home ancestor device/inode identities                            |
-| `phase`, `last_completed`  | Current phase and last successful checkpoint                              |
-| `runs`                     | Exact commands, PIDs, explicit options, streams, times and statuses       |
-| `migration`                | Optional original source ID and exact direct/folded legacy link inventory |
+| Field                       | Meaning                                                                   |
+| --------------------------- | ------------------------------------------------------------------------- |
+| `id`, `pid`, `started`      | Operation identity, initiating PID and epoch start time                   |
+| `target_root`, `state_dir`  | Canonical target/state binding                                            |
+| `old`, `new`                | Previous and intended applied receipts                                    |
+| `plan`                      | Frozen selection/provenance and filtering inputs                          |
+| `parents_before`            | Existing home ancestor device/inode identities                            |
+| `parents_before_filesystem` | Optional Linux boot ID and device-to-UUID map                             |
+| `phase`, `last_completed`   | Current phase and last successful checkpoint                              |
+| `runs`                      | Exact commands, PIDs, explicit options, streams, times and statuses       |
+| `migration`                 | Optional original source ID and exact direct/folded legacy link inventory |
 
 Successful checkpoints are `validated`, `built`, `simulated`, `stow-complete`,
 `verified` and `published`. Running/failure phases include `building`,
@@ -239,7 +263,8 @@ run never advances the last completed checkpoint to success.
 
 An applied receipt records `generation` (or null), `target_root`, `state_dir`,
 the canonical manifest digest `manifest_sha256`, literal home `links`, and the
-verified `ancestors` of its active targets.
+verified `ancestors` of its active targets. The optional `ancestors_filesystem`
+field records the boot ID and the UUIDs of identifiable Linux filesystems.
 Generation manifests retain the plan plus their generation identity. A receipt
 or manifest mismatch fails closed. Intent and completion records bridge crashes
 between atomic metadata publications; they are not user-editable configuration.
@@ -284,10 +309,10 @@ not an atomic switch. No automatic rollback hides a failed command.
 `inspect_applied` reports each recorded owner and literal-link ownership,
 including deep or dangling links without source discovery. `preview_delete`
 checks the recorded inventory without modifying it. Source hooks run after a
-successful `execstow stow|restow` (also after a verified link no-op, which
-publishes nothing) and after a successful `migrate` (with action `stow`), in
+successful `execstow stow|restow` (including verified link no-ops) and after a
+successful `migrate` (with action `stow`), in
 low-to-high source priority and lexical filename order. The hook
-receives the Stow action, `DOTFILES_DIR` and `DOTFILETRACKER_SOURCE_ID`.
+receives the Stow action, `DOTFILES_DIR` and `ENVMAKER_SOURCE_ID`.
 Duplicate hook basenames run in both sources; failures only warn. Previews,
 deletion, recovery and failed applications do not run hooks.
 

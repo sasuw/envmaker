@@ -1,6 +1,7 @@
 # shellcheck shell=bash
 # Locate Stow through its own interpreter and library setup, not a Perl-version
-# directory guessed from the development host. No Stow actions run here.
+# directory guessed from the development host. Stow actions run only in the
+# helpers these functions start.
 dft_stow_run() {
     local stow_exec="${1:-/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow}"
     local helper="$2"
@@ -60,4 +61,31 @@ dft_overlay_command() {
     DFT_OVERLAY_VERBOSE="${VERBOSE_MODE:-0}" DFT_OVERLAY_DEBUG="${DEBUG_MODE:-0}" \
         dft_stow_run "/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow" overlay_command.pl \
         "$action" "$preview" "$command" "$from" "${registry[@]+"${registry[@]}"}"
+}
+
+# Prepare the target of one legacy --no-folding Stow call (bin/stow_prepare.pl):
+# unfold directory symlinks folded into another Stow directory of the same
+# repository, and optionally create missing directories ("stow") and back up
+# conflicting regular files. Stow's own library from the configured
+# /opt/stow-$STOW_VERSION installation decides which package paths are
+# visited, so ignored paths stay untouched. Returns non-zero on any inspection
+# or replacement failure; callers must not run Stow then. Counts go to REPORT
+# as folded=N and backups=N lines.
+# Usage: dft_prepare_legacy_stow REPO STOW_DIR TARGET PREVIEW CREATE_DIRS BACKUP REPORT PACKAGE...
+dft_prepare_legacy_stow() {
+    local repo="$1" stow_dir="$2" target="$3" preview="$4" create_dirs="$5" backup="$6" report="$7"
+    local args
+    shift 7
+    args=(--repo "$repo" --stow-dir "$stow_dir" --target "$target" --report "$report")
+    if [[ "$preview" == 1 ]]; then
+        args+=(--preview)
+    fi
+    if [[ "$create_dirs" == 1 ]]; then
+        args+=(--create-dirs)
+    fi
+    if [[ "$backup" == 1 ]]; then
+        args+=(--backup)
+    fi
+    DFT_BOLD="${bold:-}" DFT_BOLDEND="${boldend:-}" \
+        dft_stow_run "/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow" stow_prepare.pl "${args[@]}" -- "$@"
 }

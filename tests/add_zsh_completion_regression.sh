@@ -32,12 +32,12 @@ new_test_environment() {
     local test_dir="${TEST_ROOT}/${name}"
 
     mkdir -p \
-        "${test_dir}/home/.config/dotfiletracker" \
+        "${test_dir}/home/.config/envmaker" \
         "${test_dir}/home/dotfiles/parts/application"
     # This intentionally writes a literal variable for the script to expand.
     # shellcheck disable=SC2016
     printf '%s\n' 'dotfiles_dir="$HOME/dotfiles"' \
-        > "${test_dir}/home/.config/dotfiletracker/config"
+        > "${test_dir}/home/.config/envmaker/config"
     printf '%s\n' "$test_dir"
 }
 
@@ -64,6 +64,7 @@ test_saves_exact_input_and_stows_completion_package() {
     local fake_stow
     local stow_log
     local stow_output
+    local expected_stow_output
     local output
 
     test_dir=$(new_test_environment "save-and-stow")
@@ -78,7 +79,7 @@ test_saves_exact_input_and_stows_completion_package() {
 
     output="$(
         HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" \
-            DOTFILETRACKER_STOW_EXEC="$fake_stow" \
+            ENVMAKER_STOW_EXEC="$fake_stow" \
             STOW_LOG="$stow_log" \
             bash "$ADD_COMPLETION_SH" exampletool < "$expected_file"
     )"
@@ -95,6 +96,19 @@ test_saves_exact_input_and_stows_completion_package() {
     assert_contains "$stow_output" "arg=--target=$test_home" "Stow should target the test home"
     assert_contains "$stow_output" "arg=--restow" "the completion package should be restowed"
     assert_contains "$stow_output" "arg=completions" "only the completions package should be restowed"
+    # Same link layout as envmaker.sh execstow, and only the completions package.
+    expected_stow_output="$(printf '%s\n' \
+        "cwd=${dotfiles_dir}/parts/application/exampletool" \
+        "arg=--verbose=0" \
+        "arg=--no-folding" \
+        "arg=--target=$test_home" \
+        "arg=--restow" \
+        "arg=completions")"
+    [[ "$stow_output" == "$expected_stow_output" ]] || {
+        echo "ASSERTION FAILED: Stow should run once with --no-folding for the completions package only"
+        printf 'Expected:\n%s\nActual:\n%s\n' "$expected_stow_output" "$stow_output"
+        exit 1
+    }
 }
 
 test_refuses_overwrite_without_force() {
@@ -167,8 +181,8 @@ test_stack_source_destination_and_reconciliation() (
     export XDG_DATA_HOME="$HOME/.local/share" XDG_CACHE_HOME="$HOME/.cache"
     local generic="$test_dir/generic" personal="$test_dir/personal" output
     local relative='parts/application/printf/completions/.shellinclude/completions_printf.sh'
-    mkdir -p "$XDG_CONFIG_HOME/dotfiletracker" "$generic/parts/application" "$personal/parts/application"
-    printf 'source.generic=%s\nsource.personal=%s\n' "$generic" "$personal" > "$XDG_CONFIG_HOME/dotfiletracker/config"
+    mkdir -p "$XDG_CONFIG_HOME/envmaker" "$generic/parts/application" "$personal/parts/application"
+    printf 'source.generic=%s\nsource.personal=%s\n' "$generic" "$personal" > "$XDG_CONFIG_HOME/envmaker/config"
     printf '#compdef printf\n_complete_printf() { :; }\n' > "$test_dir/input"
     if output=$(bash "$ADD_COMPLETION_SH" --no-stow printf < "$test_dir/input" 2>&1); then
         echo 'ASSERTION FAILED: stack completion requires a named source'
@@ -176,7 +190,7 @@ test_stack_source_destination_and_reconciliation() (
     fi
     assert_contains "$output" 'require --source' 'missing source is explicit'
     bash "$ADD_COMPLETION_SH" --source personal --dry-run printf < "$test_dir/input" >/dev/null
-    [[ ! -e "$personal/$relative" && ! -e "$HOME/.dotfiletracker-lock" && ! -e "$XDG_STATE_HOME" ]]
+    [[ ! -e "$personal/$relative" && ! -e "$HOME/.envmaker-lock" && ! -e "$XDG_STATE_HOME" ]]
     bash "$ADD_COMPLETION_SH" --source personal printf < "$test_dir/input" > "$test_dir/first.log"
     cmp "$test_dir/input" "$personal/$relative"
     cmp "$test_dir/input" "$HOME/.shellinclude/completions_printf.sh"

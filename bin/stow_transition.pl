@@ -3,7 +3,7 @@ use strict;
 use warnings;
 use File::Basename ();
 use lib File::Basename::dirname(__FILE__);
-use Dotfiletracker::StowRuntime qw(load_stow);
+use Envmaker::StowRuntime qw(load_stow);
 @ARGV == 7 or die "Usage: stow_transition.pl STOW_EXEC VERSION STOW_DIR TARGET SIMULATE OLD NEW\nInternal controlled transition; no CLI resource-file parsing.\n";
 my ($exe, $version, $directory, $target, $simulate, $old, $new) = @ARGV;
 load_stow($exe, $version);

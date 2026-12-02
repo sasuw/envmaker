@@ -10,7 +10,7 @@ source trees, the pinned Stow installation from the
 1. Keep both checkouts at stable paths. envmaker never clones, updates or
    merges Git repositories. Ordinary uncommitted source edits are supported.
 2. Replace the single-repository `dotfiles_dir` setting in
-   `${XDG_CONFIG_HOME:-$HOME/.config}/dotfiletracker/config` with ordered entries:
+   `${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config` with ordered entries:
 
    ```text
    source.generic="~/dotfiles/generic"
@@ -146,7 +146,7 @@ edit metadata or shorten link paths.
   provided. The explicit deletion path is tested.
 - **An alternate XDG state path or missing ownership evidence.** Restore the
   recorded state location and inspect recovery. Never delete the reserved
-  `.dotfiletracker-lock` inode or `.dotfiletracker-owner.json` to get past a
+  `.envmaker-lock` inode or `.envmaker-owner.json` to get past a
   failure.
 
 ## Inspect, delete and choose utility destinations

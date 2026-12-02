@@ -40,7 +40,7 @@ test_init_creates_usable_repo_without_config() {
     for item in README.md docs/getting_started.md common/.gitkeep parts/.gitkeep rules/.gitkeep; do
         cmp "$REPO_ROOT/templates/dotfiles/$item" "$destination/$item" || fail "template differs: $item"
     done
-    [[ ! -e "$XDG_CONFIG_HOME/dotfiletracker/config" ]] || fail 'init must not create configuration'
+    [[ ! -e "$XDG_CONFIG_HOME/envmaker/config" ]] || fail 'init must not create configuration'
     [[ -z "$(git -C "$destination" remote)" ]] || fail 'init must not add a remote'
     if git -C "$destination" rev-parse --verify HEAD >/dev/null 2>&1; then
         fail 'init must not commit files'
@@ -62,15 +62,15 @@ test_init_preserves_existing_git_and_config() {
     local destination="$TEST_ROOT/empty-clone"
     local configured="$TEST_ROOT/configured"
 
-    mkdir -p "$configured" "$XDG_CONFIG_HOME/dotfiletracker"
-    printf 'dotfiles_dir=%s\n' "$configured" >"$XDG_CONFIG_HOME/dotfiletracker/config"
-    cp "$XDG_CONFIG_HOME/dotfiletracker/config" "$TEST_ROOT/config.before"
+    mkdir -p "$configured" "$XDG_CONFIG_HOME/envmaker"
+    printf 'dotfiles_dir=%s\n' "$configured" >"$XDG_CONFIG_HOME/envmaker/config"
+    cp "$XDG_CONFIG_HOME/envmaker/config" "$TEST_ROOT/config.before"
     git init --quiet "$destination"
     git -C "$destination" remote add origin https://example.invalid/dotfiles.git
     cp "$destination/.git/config" "$TEST_ROOT/git.before"
     bash "$ENVMAKER_SH" init "$destination"
     cmp "$TEST_ROOT/git.before" "$destination/.git/config" || fail 'existing Git config must remain unchanged'
-    cmp "$TEST_ROOT/config.before" "$XDG_CONFIG_HOME/dotfiletracker/config" || fail 'default configuration must remain unchanged'
+    cmp "$TEST_ROOT/config.before" "$XDG_CONFIG_HOME/envmaker/config" || fail 'default configuration must remain unchanged'
     [[ -z "$(find "$configured" -mindepth 1 -print -quit)" ]] || fail 'configured tree must remain unchanged'
     expect_failure 'empty except for .git' init "$destination"
 }

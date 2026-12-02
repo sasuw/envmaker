@@ -73,7 +73,7 @@ class PublicSmoke(unittest.TestCase):
             self.assertFalse(target.is_symlink())
             self.assertEqual(lower.read_text(), "generic\n")
             # Source selection and all generated state stay in this fixture.
-            self.assertTrue((home / ".local/state/dotfiletracker").is_dir())
+            self.assertTrue((home / ".local/state/envmaker").is_dir())
 
 
 if __name__ == "__main__":

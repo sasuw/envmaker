@@ -5,8 +5,8 @@ use File::Basename ();
 use lib File::Basename::dirname(__FILE__);
 use Encode qw(decode FB_CROAK);
 use JSON::PP;
-use Dotfiletracker::StowRuntime qw(load_stow);
-use Dotfiletracker::OverlayPlanner qw(build_plan read_registry);
+use Envmaker::StowRuntime qw(load_stow);
+use Envmaker::OverlayPlanner qw(build_plan read_registry);
 
 sub usage { return "Usage: overlay_plan.pl STOW_EXEC VERSION plan|explain [TARGET]\nRead-only: frozen source/package registry on stdin; JSON on stdout.\n"; }
 if (@ARGV == 1 && ($ARGV[0] eq '-h' || $ARGV[0] eq '--help')) { print usage(); exit 0; }

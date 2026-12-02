@@ -1,4 +1,4 @@
-package Dotfiletracker::OverlayPlanner;
+package Envmaker::OverlayPlanner;
 use strict;
 use warnings;
 use feature 'fc';
@@ -201,7 +201,7 @@ sub build_plan {
             or fail('Package directory is missing or traverses a symlink: ', quote_path($package_path));
         !$seen_packages{"$id\0$package_path"}++ or fail('Repeated package discovery: ', quote_path($package_path));
         my $relative_package = substr($package_path, length($root) + 1);
-        my $stow = Dotfiletracker::FrozenStow->new(dir => dirname($package_path), target => $home, 'no-folding' => 1);
+        my $stow = Envmaker::FrozenStow->new(dir => dirname($package_path), target => $home, 'no-folding' => 1);
         my $policy = eval { freeze_ignore_policy($package_path, $stow, \%policy_cache) };
         $@ and fail('Invalid ignore policy for ', quote_path($package_path), ': ', $@);
         push @package_records, { source_id => $id, package_relative => text_path($relative_package),
@@ -258,7 +258,7 @@ sub build_plan {
         application_enabled => JSON::PP::true };
 }
 
-package Dotfiletracker::FrozenStow;
+package Envmaker::FrozenStow;
 our @ISA = ('Stow');
 sub get_ignore_regexps { return @{$_[0]{frozen_ignore_regexps}}; }
 

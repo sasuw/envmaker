@@ -45,15 +45,48 @@ discovery_selector_value_is_safe() {
     return 0
 }
 
+# An alternative directory name lists values separated by `_OR_` or by a bare
+# uppercase `OR`; `_OR_` is consumed as a whole, so `bsd_OR_macos` lists `bsd`
+# and `macos`, and `aORlaptopORb` lists `a`, `laptop` and `b`. The name matches
+# when one listed value equals VALUE exactly. A name without a separator, or
+# one equal to VALUE, is not an alternative: the direct match covers it.
+discovery_alternative_name_matches() {
+    local name="$1" value="$2" listed
+    [[ "$name" == *OR* && "$name" != "$value" ]] || return 1
+    # `/` cannot occur in a directory name, so it marks the component borders.
+    listed=${name//_OR_//}
+    listed=${listed//OR//}
+    [[ "/${listed}/" == *"/${value}/"* ]]
+}
+
 # Fallback for a part without a regular rules/<part> file.
 # Only three built-in two-level groups are evaluated:
 #   hostname     value of the `hostname` command selects parts/hostname/<value>
 #   ostype       value of the built-in `ostype` function selects parts/ostype/<value>
 #   application  `command -v <child>` (presence only) selects parts/application/<child>
-# Directories named `<value>*OR*` or `*OR*<value>` are selected as well. Any
-# other ruleless part is inactive: its name is never executed and its children
-# are never scanned. An empty, failed or unsafe selector value selects nothing.
+# An alternative directory lists several values in its name, separated by
+# `_OR_` or a bare uppercase `OR` (see discovery_alternative_name_matches).
+# Every alternative directory that lists the value is selected, in byte order,
+# before the value's own directory. Any other ruleless part is inactive: its
+# name is never executed and its children are never scanned. An empty, failed
+# or unsafe selector value selects nothing. A failed listing of the
+# alternatives fails discovery instead of returning a partial selection.
+#
+# Names are compared byte for byte. Bash's case options, set by a caller or
+# inherited through BASHOPTS, would make `case`, `[[ == ]]` and
+# ${name//pattern/} ignore case (nocasematch) or globs ignore it (nocaseglob),
+# so they are off while a group is selected and restored afterwards.
 select_ruleless_group() {
+    local restore_nocasematch=0 restore_nocaseglob=0 rc=0
+    if shopt -q nocasematch; then restore_nocasematch=1; shopt -u nocasematch; fi
+    if shopt -q nocaseglob; then restore_nocaseglob=1; shopt -u nocaseglob; fi
+    discovery_select_group "$@" || rc=$?
+    if [[ $restore_nocasematch -eq 1 ]]; then shopt -s nocasematch; fi
+    if [[ $restore_nocaseglob -eq 1 ]]; then shopt -s nocaseglob; fi
+    return "$rc"
+}
+
+discovery_select_group() {
     local base_dir="$1"
     local group="$2"
     local group_dir="${base_dir}/${group}"
@@ -61,6 +94,9 @@ select_ruleless_group() {
     local dir_to_add
     local subdir
     local subdir_name
+    local record
+    local listed_complete=0
+    local candidates=()
 
     case "$group" in
         hostname | ostype)
@@ -71,12 +107,34 @@ select_ruleless_group() {
                 debugEcho "Selector ${group} returned no usable value; selecting nothing below ${group_dir}"
                 return 0
             fi
-            dir_to_add=$(find "$group_dir/" -mindepth 1 -maxdepth 1 -type d \( -name "$value*OR*" -o -name "*OR*$value" \) -print -quit)
-            debugEcho "Checking OR-dir ${dir_to_add}"
-            if [[ -n "$dir_to_add" && -d "$dir_to_add" ]]; then
-                debugEcho "Adding ${dir_to_add}"
-                directories+=("$dir_to_add")
+            # NUL-delimited and byte-sorted, so every name and every locale
+            # gives the same stable order. The reader cannot see the status of
+            # a process substitution, so the producer appends an empty record
+            # only after both find and sort succeeded; find never prints an
+            # empty path. Without it the listing is incomplete.
+            while IFS= read -r -d '' record; do
+                if [[ -z "$record" ]]; then
+                    listed_complete=1
+                    break
+                fi
+                candidates+=("$record")
+            done < <(
+                set -o pipefail
+                find "$group_dir/" -mindepth 1 -maxdepth 1 -type d -name '*OR*' -print0 |
+                    LC_ALL=C sort -z && printf '\0'
+            )
+            if [[ $listed_complete -ne 1 ]]; then
+                printf 'Cannot list the alternative directories in %s; discovery stopped.\n' "$group_dir" >&2
+                return 1
             fi
+            for dir_to_add in "${candidates[@]+"${candidates[@]}"}"; do
+                subdir_name=${dir_to_add##*/}
+                debugEcho "Checking OR-dir ${dir_to_add}"
+                if discovery_alternative_name_matches "$subdir_name" "$value"; then
+                    debugEcho "Adding ${dir_to_add}"
+                    directories+=("${group_dir}/${subdir_name}")
+                fi
+            done
             dir_to_add="${group_dir}/${value}"
             debugEcho "Checking dir ${dir_to_add}"
             if [[ -d "$dir_to_add" ]]; then
@@ -138,7 +196,7 @@ find_matching_directories() {
             debugEcho "Not adding directory based on RULE: ${dir_name}, also not checking further"
         else
             debugEcho "Directory ${dir_name} is not rule-based."
-            select_ruleless_group "$base_dir" "$dir_name"
+            select_ruleless_group "$base_dir" "$dir_name" || return 1
         fi
         debugEcho -e "--------------------------\n"
     done
@@ -155,8 +213,8 @@ discover_source() {
     local dotfile_parts_dir="$1/parts"
     local rules_dir="$1/rules"
     local DOTFILES_DIR="$1"
-    local DOTFILETRACKER_SOURCE_ID="$2"
-    export DOTFILES_DIR DOTFILETRACKER_SOURCE_ID
+    local ENVMAKER_SOURCE_ID="$2"
+    export DOTFILES_DIR ENVMAKER_SOURCE_ID
     find_matching_directories "$dotfile_parts_dir"
 }
 

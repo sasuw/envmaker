@@ -6,7 +6,7 @@ It is shared by envmaker and its companion writers. For migration steps, see
 
 ## Configuration
 
-The registry uses `${XDG_CONFIG_HOME:-$HOME/.config}/dotfiletracker/config`.
+The registry uses `${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config`.
 An ordered registry looks like this:
 
 ```text
@@ -59,11 +59,11 @@ conflicts, the portable target namespace and JSON output.
 
 Rules run once per source discovery, in the caller's working directory. In
 stack mode they get `DOTFILES_DIR` set to the physical source root and
-`DOTFILETRACKER_SOURCE_ID` set to its ID; single-repository rules get neither
-variable. A successful executable rule selects its source's part; any
-nonzero result makes that part inactive. A non-executable regular rule is also
-inactive. A missing or non-regular rule uses the built-in fallback, which
-knows only three part names:
+`ENVMAKER_SOURCE_ID` set to its ID. In single-repository mode, rules inherit
+these variables only if the caller exported them. An executable rule selects
+its source's part when it exits with status zero. A nonzero exit or a
+non-executable regular rule makes the part inactive. A missing or non-regular
+rule uses the built-in fallback, which knows only three part names:
 
 - `parts/hostname/<host>` is selected by the output of the `hostname` command;
 - `parts/ostype/<os>` is selected by the output of the built-in `ostype` function:
@@ -72,18 +72,31 @@ knows only three part names:
 - `parts/application/<command>` is selected when `command -v <command>`
   finds the command; neither `application` nor `<command>` is executed.
 
-For `hostname` and `ostype`, one directory whose name matches the shell
-pattern `<value>*OR*` or `*OR*<value>` is selected in addition to the value's
-own directory. The pattern is loose: the value `laptop` also matches `laptop2ORwork`. An empty or failed value, `.`, `..`, or a value with `/`, a newline
-or a glob character selects nothing. Every other part without a regular rule is
+For `hostname` and `ostype`, a directory can list several values in its name,
+separated by `_OR_` or by a bare uppercase `OR`. `_OR_` is one separator, so
+`bsd_OR_macos` lists `bsd` and `macos`, and `aORlaptopORb` lists `a`, `laptop`
+and `b`. Such a directory is selected when one listed value equals the
+selector value exactly, wherever it stands in the list: the value `laptop`
+selects `aORlaptopORb` and `workORlaptop`, but not `laptop2ORwork`,
+`workORxlaptop` or `laptoporwork`. Every matching directory is selected, in
+byte order, followed by the value's own directory. A value that itself
+contains uppercase `OR` cannot be listed this way; give it its own directory.
+Names are compared case-sensitively, also when Bash case options such as
+`nocasematch` are inherited. If the alternatives cannot be listed, discovery
+fails and the command stops with a nonzero status instead of using a partial
+selection.
+An empty or failed value, `.`, `..`, or a value with `/`, a newline or a glob
+character selects nothing. Every other part without a regular rule is
 inactive: discovery never executes its name and never scans its subdirectories.
 One source's inactive rule never disables a part in another source.
 
 Rules and the `hostname` selector are trusted executable inputs. They can have side
 effects even during inspection or dry-run; the wrapper does not sandbox them.
-Apply and migration discover under the shared target lock. Recorded-generation
-inspection, deletion and recovery bypass source parsing/discovery when the target
-ownership record exists, so unavailable sources do not block those operations.
+Apply and migration discover under the shared target lock. Recovery bypasses
+the source registry. With no explicit legacy root override, `ls`, `del` and
+`execstow delete` use recorded state when the guard detects protected or
+unfinished stack ownership or an applied generation. These operations can then
+run with unavailable sources.
 
 ## Shared interfaces
 
@@ -104,7 +117,8 @@ module and version. A shebang of exactly `#!/usr/bin/env perl`, or an absolute p
 
 Stack dispatch accepts `listdirs`, `plan`, `explain TARGET`, `ls`,
 `execstow stow|restow|delete`, `del`, `migrate --from ID` and
-`recover inspect|resume|restore`. `stow`, `delete`, `del` and real migration retain
+`recover inspect|resume|restore` and `recover rebind-device OLD_DEVICE FILESYSTEM_UUID`.
+`stow`, `delete`, `del` and real migration retain
 confirmation; `restow` skips it. Noninteractive confirmation needs `--yes`.
 `ls` is JSON with recorded owners and an `owned` flag based on literal links
 and ancestor identity. `pending` reports unfinished operations.

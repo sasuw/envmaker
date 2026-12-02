@@ -67,7 +67,7 @@ directly.
 ## Apply generic and personal sources together
 
 You can register two existing checkouts in
-`${XDG_CONFIG_HOME:-$HOME/.config}/dotfiletracker/config`, lowest priority
+`${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config`, lowest priority
 first:
 
 ```text
