@@ -73,9 +73,10 @@ release_temp_file() {
             fi
         done
     fi
-    ENVMAKER_TEMP_FILES=()
     if ((${#remaining[@]} > 0)); then
         ENVMAKER_TEMP_FILES=("${remaining[@]}")
+    else
+        ENVMAKER_TEMP_FILES=()
     fi
 }
 
@@ -817,6 +818,20 @@ if ! dft_reject_legacy_names; then
     exit 1
 fi
 
+# Legacy Stow changes directory while processing parts. Keep the registry
+# anchored to the caller's directory even when XDG_CONFIG_HOME is relative.
+checkout_registry=$(envmaker_config_path)
+[[ "$checkout_registry" == /* ]] || checkout_registry="$PWD/$checkout_registry"
+
+register_applied_checkout() {
+    [[ $DRY_RUN -eq 0 ]] || return 0
+    case "$1" in
+        stow|restow)
+            perl "${script_dir}/bin/register_checkout.pl" "$checkout_registry" "$script_dir" || :
+            ;;
+    esac
+}
+
 stack_command() {
     case "$1" in
         ls)
@@ -838,11 +853,13 @@ stack_command() {
             fi
             [[ "$stowcmd" == restow ]] || confirm_continue
             dft_overlay_command "$action" "$DRY_RUN" "$stowcmd" -
+            register_applied_checkout "$stowcmd"
             ;;
         migrate)
             [[ $# -eq 3 && "$2" == --from && -n "$3" ]] || { printf 'Usage: migrate --from SOURCE_ID\n' >&2; return 1; }
             [[ $DRY_RUN -eq 1 ]] || confirm_continue
             dft_overlay_command migrate "$DRY_RUN" stow "$3"
+            register_applied_checkout stow
             ;;
         *) dft_require_legacy; return 1 ;;
     esac
@@ -1249,6 +1266,9 @@ case "$function_name" in
         dft_guard_legacy_entry "$DRY_RUN" "${script_dir}/envmaker.sh" "${ORIGINAL_ARGS[@]}"
         announce_modes
         "$function_name" "$@"
+        if [[ "$function_name" == execstow ]]; then
+            register_applied_checkout "$1"
+        fi
         ;;
     listdirs|ls) "$function_name" "$@" ;;
     *)

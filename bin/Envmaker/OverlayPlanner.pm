@@ -13,7 +13,10 @@ use IPC::Open3;
 use JSON::PP;
 use Symbol qw(gensym);
 use Unicode::Normalize qw(NFC);
+use version ();
 our @EXPORT_OK = qw(build_plan read_registry);
+
+use constant MINIMUM_GIT => '2.34.1';
 
 # Paths stay in filesystem byte form internally; JSON strings are Unicode.
 # Invalid UTF-8 fails explicitly instead of silently changing a link's path.
@@ -65,16 +68,64 @@ sub capture {
     return ($? == 0, $stdout, $stderr);
 }
 
-sub git_provenance {
+sub git_source {
     my ($root) = @_;
+    local $ENV{LC_ALL} = 'C';
     my @git = ('git', '-c', 'core.fsmonitor=false', '-C', $root);
-    my ($ok, $top) = capture(@git, 'rev-parse', '--show-toplevel');
-    return { commit => undef, dirty => undef } unless $ok;
-    $top =~ s/\n\z//;
-    return { commit => undef, dirty => undef } unless abs_path($top) eq $root;
-    my ($has_commit, $commit) = capture(@git, 'rev-parse', '--verify', 'HEAD');
+    my ($ok, $top, $error) = capture(@git, 'rev-parse', '--show-toplevel');
+    # Git uses the same exit status for a missing repository and a failed
+    # lookup of a real repository. Only accept its known non-worktree results.
+    if (!$ok && !length($top)) {
+        return undef if $error eq "fatal: this operation must be run in a work tree\n";
+        return undef if !-e "$root/.git" && !-l "$root/.git"
+            && $error =~ /\Afatal: not a git repository\b/;
+    }
+    $ok && !length($error) && $top =~ m{\A/} && $top =~ s/\n\z//
+        or fail('Cannot determine source Git worktree: ', quote_path($root));
+    my $physical_top = abs_path($top);
+    defined $physical_top && -d $physical_top
+        or fail('Cannot resolve source Git worktree: ', quote_path($root));
+    return undef unless $physical_top eq $root;
+
+    my ($version_ok, $reported, $version_error) = capture('git', '--version');
+    $version_ok && !length($version_error)
+        && $reported =~ /\Agit version ([0-9]+\.[0-9]+\.[0-9]+)(?=[. \n]|\z)/
+        or fail('Cannot determine source Git version for ', quote_path($root),
+            ' (requires Git ', MINIMUM_GIT, ' or newer)');
+    my $installed = $1;
+    version->parse("v$installed") >= version->parse('v' . MINIMUM_GIT)
+        or fail('Git ', MINIMUM_GIT, ' or newer is required for source ', quote_path($root),
+            ' (found ', $installed, ')');
+    return \@git;
+}
+
+sub git_ignored_entries {
+    my ($root, $git) = @_;
+    # Git can collapse a wholly ignored directory but enumerates ignored
+    # descendants separately when the index contains entries under it.
+    my ($ok, $paths, $error) = capture(@$git,
+        'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory');
+    $ok && !length($error)
+        or fail('Cannot read source Git ignore rules: ', quote_path($root));
+    return {} unless length $paths;
+    $paths =~ s/\0\z// && length $paths
+        or fail('Malformed source Git ignore inventory: ', quote_path($root));
+    my %ignored;
+    for my $path (split /\0/, $paths, -1) {
+        $path =~ s{/\z}{};
+        $path !~ m{(?:\A|/)\.{0,2}(?:/|\z)}
+            or fail('Invalid path in source Git ignore inventory: ', quote_path($root));
+        $ignored{$path} = 1;
+    }
+    return \%ignored;
+}
+
+sub git_provenance {
+    my ($root, $git) = @_;
+    return { commit => undef, dirty => undef } unless $git;
+    my ($has_commit, $commit) = capture(@$git, 'rev-parse', '--verify', 'HEAD');
     $commit =~ s/\n\z//;
-    my ($status_ok, $status) = capture(@git, 'status', '--porcelain=v1', '-z', '--untracked-files=normal');
+    my ($status_ok, $status) = capture(@$git, 'status', '--porcelain=v1', '-z', '--untracked-files=normal');
     $status_ok or fail('Cannot read source Git status: ', quote_path($root));
     return { commit => $has_commit ? $commit : undef,
              dirty => length($status) ? JSON::PP::true : JSON::PP::false };
@@ -154,9 +205,11 @@ sub build_plan {
             or fail('Source root disappeared or changed: ', quote_path($root));
         my @stat = stat $root;
         !$roots{"$stat[0]:$stat[1]"}++ or fail('Repeated physical source root');
+        my $git = git_source($root);
+        my $ignored = $git ? git_ignored_entries($root, $git) : {};
         my $record = { id => $id, root => text_path($root),
-                       git => git_provenance($root) };
-        $source_by_id{$id} = { root => $root, rank => scalar(@source_records) };
+                       git => git_provenance($root, $git) };
+        $source_by_id{$id} = { root => $root, rank => scalar(@source_records), ignored => $ignored };
         push @source_records, $record;
     }
     @$sources or fail('Empty source registry');
@@ -201,6 +254,12 @@ sub build_plan {
             or fail('Package directory is missing or traverses a symlink: ', quote_path($package_path));
         !$seen_packages{"$id\0$package_path"}++ or fail('Repeated package discovery: ', quote_path($package_path));
         my $relative_package = substr($package_path, length($root) + 1);
+        my $git_ignored = $source->{ignored};
+        my $ancestor = $relative_package;
+        while ($ancestor ne '.' && !$git_ignored->{$ancestor}) {
+            $ancestor = dirname($ancestor);
+        }
+        next if $ancestor ne '.';
         my $stow = Envmaker::FrozenStow->new(dir => dirname($package_path), target => $home, 'no-folding' => 1);
         my $policy = eval { freeze_ignore_policy($package_path, $stow, \%policy_cache) };
         $@ and fail('Invalid ignore policy for ', quote_path($package_path), ': ', $@);
@@ -215,7 +274,7 @@ sub build_plan {
             closedir $dh or fail('Cannot close directory: ', quote_path($directory));
             for my $name (@names) {
                 my $target = length($relative_dir) ? "$relative_dir/$name" : $name;
-                next if $target eq '.stow-local-ignore';
+                next if $git_ignored->{"$relative_package/$target"} || $target eq '.stow-local-ignore';
                 my $ignored = eval { $stow->ignore(dirname($package_path), basename($package_path), $target) };
                 $@ and fail('Invalid ignore policy for ', quote_path($package_path), ': ', $@);
                 next if $ignored;

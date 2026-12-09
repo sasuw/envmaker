@@ -1019,6 +1019,22 @@ case_test 'migration previews, direct and folded links, failures and rollback' =
     }
 };
 
+case_test 'migration preserves a link replaced with the same text after inventory' => sub {
+    my $f = fixture();
+    write_file("$f->{generic}/common/pkg/.setting", 'source');
+    my ($stowed, undef, $error) = run($f, "/opt/stow-$version/bin/stow", '--dir',
+        "$f->{generic}/common", '--target', $f->{home}, 'pkg');
+    ok($stowed, 'legacy Stow fixture') or diag($error);
+    my $path = "$f->{home}/.setting";
+    my $text = readlink $path;
+    my ($ok, undef, $diagnostic) = driver($f, 'migrate', 'migration-replace-link');
+    ok(!$ok, 'migration stops before removing the replaced link');
+    like($diagnostic, qr/Migration link was replaced:/, 'migration reports the replacement');
+    is(readlink($path), $text, 'the replacement link stays');
+    is(readlink("$path.saved"), $text, 'the original link stays at its new name');
+    ok(!(receipt($f) && receipt($f)->{generation}), 'no generation is published');
+};
+
 case_test 'migration refuses unrelated links and structural transitions without source changes' => sub {
     for my $kind (qw(unrelated absolute ignored structural replacement ancestor)) {
         my $f = fixture();
@@ -1137,8 +1153,14 @@ case_test 'migration preserves Git worktrees and structural refusal has a deleti
 case_test 'public stack apply migration inspection deletion and utility destinations' => sub {
     for my $first (qw(stow restow migrate)) {
         my $f = fixture();
+        $f->{env}{GIT_CONFIG_NOSYSTEM} = 1;
+        $f->{env}{GIT_CONFIG_GLOBAL} = '/dev/null';
+        my ($initialized, undef, $git_error) = run($f, 'git', '-C', $f->{personal}, 'init', '-q');
+        ok($initialized, 'initializes personal Git source') or diag($git_error);
+        write_file("$f->{personal}/.gitignore", "*.pyc\n");
         write_file("$f->{generic}/common/pkg/.setting", 'generic');
         write_file("$f->{personal}/common/other/.setting", 'personal');
+        write_file("$f->{personal}/common/other/artifact.pyc", 'ignored');
         if ($first eq 'migrate') {
             my ($ok) = run($f, "/opt/stow-$version/bin/stow", '--dir', "$f->{generic}/common", '--target', $f->{home}, '--no-folding', 'pkg');
             ok($ok, 'direct links for public migration');
@@ -1148,11 +1170,15 @@ case_test 'public stack apply migration inspection deletion and utility destinat
         ok($preview, 'public operation preview') or diag($err, $out);
         my $report = eval { JSON::PP->new->utf8->decode($out) };
         ok($report && !$report->{stow_simulation}, 'preview JSON and explicit simulation boundary');
+        is_deeply([map { $_->{target} } @{$report->{plan}{targets} || []}], ['.setting'],
+            "public $first preview excludes the Git-ignored file");
         ok(!-e $f->{state} && !-e "$f->{home}/.envmaker-lock", 'public preview leaves metadata absent');
         my ($applied, $json, $error) = run($f, 'bash', "$repo/envmaker.sh", '--verbose', '--yes', @action);
         ok($applied, "public $first succeeds") or diag($error, $json);
         like($error, qr/Stow transition:/, 'verbose mode reports controlled transition commands on stderr');
         is(read_file("$f->{home}/.setting"), 'personal', 'public frontend selects priority winner');
+        ok(!-l "$f->{home}/artifact.pyc" && !-e "$f->{home}/artifact.pyc",
+            "public $first leaves the Git-ignored file out of HOME");
         my ($noop, $noop_json) = run($f, 'bash', "$repo/envmaker.sh", 'execstow', 'restow');
         ok($noop && JSON::PP->new->utf8->decode($noop_json)->{noop}, 'public restow reconciles without confirmation and detects no-op');
         rename $f->{generic}, "$f->{generic}-gone" or die $!;
@@ -1234,6 +1260,55 @@ case_test 'fork application preserves generic status and whole-file inheritance'
     unlink "$f->{generic}/common/original/.setting" or die $!;
     apply_ok($f);
     ok(!-l "$f->{home}/.setting", 'removal from both unlinks obsolete owned target');
+};
+
+case_test 'restow reconciles newly Git-ignored targets from the same plan' => sub {
+    my $f = fixture();
+    $f->{env}{GIT_CONFIG_NOSYSTEM} = 1;
+    $f->{env}{GIT_CONFIG_GLOBAL} = '/dev/null';
+    my $source = $f->{personal};
+    my $upper = "$source/common/pkg";
+    my $shared = '__pycache__/shared.pyc';
+    my $dropped = '__pycache__/drop.pyc';
+    my $tracked = '__pycache__/tracked.pyc';
+    my ($initialized, undef, $init_error) = run($f, 'git', '-C', $source, 'init', '-q');
+    ok($initialized, 'initializes Git source') or return diag($init_error);
+    write_file("$f->{generic}/common/pkg/$shared", 'generic');
+    write_file("$upper/$_", 'personal') for ($shared, $dropped, $tracked);
+    my ($added, undef, $add_error) = run($f, 'git', '-C', $source, 'add', '--', "common/pkg/$tracked");
+    ok($added, 'stages one tracked file') or return diag($add_error);
+
+    my @cli = ('bash', "$repo/envmaker.sh");
+    my ($initial, undef, $initial_error) = run($f, @cli, '--yes', 'execstow', 'stow');
+    ok($initial, 'initial stow succeeds') or return diag($initial_error);
+    is(read_file("$f->{home}/$_"), 'personal', "initially applies upper owner for $_")
+        for ($shared, $dropped, $tracked);
+    my $old = receipt($f)->{generation};
+
+    write_file("$source/.gitignore", "__pycache__/\n");
+    my ($planned, $json, $plan_error) = run($f, @cli, 'plan');
+    ok($planned, 'plan succeeds with active Git ignores') or return diag($plan_error);
+    my $plan = JSON::PP->new->utf8->decode($json);
+    is_deeply([map { [$_->{target}, $_->{owner}{source_id}] } @{$plan->{targets}}],
+        [[$shared, 'generic'], [$tracked, 'personal']], 'plan drops one target and falls back on the other');
+    my ($explained, $explanation, $explain_error) = run($f, @cli, 'explain', $shared);
+    ok($explained, 'explain succeeds') or return diag($explain_error);
+    is(JSON::PP->new->utf8->decode($explanation)->{owner}{source_id}, 'generic', 'explain selects the lower owner');
+
+    my ($preview, $preview_json, $preview_error) = run($f, @cli, '--dry-run', 'execstow', 'restow');
+    ok($preview, 'restow preview succeeds') or return diag($preview_error);
+    is_deeply(JSON::PP->new->utf8->decode($preview_json)->{plan}{targets}, $plan->{targets}, 'preview agrees with plan');
+    is(receipt($f)->{generation}, $old, 'preview preserves applied generation');
+    my ($applied, undef, $apply_error) = run($f, @cli, 'execstow', 'restow');
+    ok($applied, 'restow succeeds') or return diag($apply_error);
+    my $generation = receipt($f)->{generation};
+    isnt($generation, $old, 'restow publishes a new generation');
+    my $manifest = Envmaker::TargetGuard::read_json("$f->{state}/manifests/$generation.json");
+    is_deeply($manifest->{targets}, $plan->{targets}, 'generation records the planned selection');
+    ok(!-e "$f->{home}/$dropped" && !-l "$f->{home}/$dropped", 'obsolete managed link is removed');
+    is(read_file("$f->{home}/$shared"), 'generic', 'shared link resolves to lower owner');
+    is(read_file("$f->{home}/$tracked"), 'personal', 'tracked path remains linked');
+    is(read_file("$upper/$dropped"), 'personal', 'ignored source artifact remains on disk');
 };
 
 case_test 'all utility entrypoints reject pending operations and replaced home entries' => sub {

@@ -43,6 +43,18 @@ dotfiles_dir=""
 source_id=""
 targets=()
 files_changed=0
+active_tmp_file=""
+
+cleanup() {
+    if [[ -n "$active_tmp_file" ]]; then
+        rm -f -- "$active_tmp_file" || return
+        active_tmp_file=""
+    fi
+}
+trap 'cleanup || :' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 while (($# > 0)); do
     case "$1" in
@@ -91,7 +103,6 @@ done
 rewrite_file() {
     local target_file="$1"
     local target_dir
-    local tmp_file
     local backup_path
 
     [[ -f "$target_file" || -L "$target_file" ]] || return 0
@@ -99,9 +110,9 @@ rewrite_file() {
 
     target_dir="$(dirname "$target_file")"
     if [[ $dry_run -eq 1 ]]; then
-        tmp_file=$(mktemp "${TMPDIR:-/tmp}/envmaker-rfk.XXXXXX")
+        active_tmp_file=$(mktemp "${TMPDIR:-/tmp}/envmaker-rfk.XXXXXX")
     else
-        tmp_file=$(mktemp "${target_dir}/.rfk.XXXXXX")
+        active_tmp_file=$(mktemp "${target_dir}/.rfk.XXXXXX")
     fi
 
     sed -E "
@@ -110,10 +121,10 @@ rewrite_file() {
       s/^([[:space:]]*)function[[:space:]]+([a-zA-Z0-9_.:?-]+)[[:space:]]*(\([[:space:]]*\))?[[:space:]]*(\{.*)$/\1\2() \4/;
       t;
       s/^([[:space:]]*)function[[:space:]]+([a-zA-Z0-9_.:?-]+)[[:space:]]*(\([[:space:]]*\))?[[:space:]]+(.*)$/\1\2() \4/
-    " "$target_file" >"$tmp_file"
+    " "$target_file" >"$active_tmp_file"
 
-    if cmp -s "$target_file" "$tmp_file"; then
-        rm -f "$tmp_file"
+    if cmp -s "$target_file" "$active_tmp_file"; then
+        cleanup
         return 0
     fi
 
@@ -122,11 +133,12 @@ rewrite_file() {
 
     if [[ $dry_run -eq 1 ]]; then
         echo "Would update $target_file (backup: $backup_path)"
-        rm -f "$tmp_file"
+        cleanup
     else
-        envmaker_preserve_file_mode "$target_file" "$tmp_file"
+        envmaker_preserve_file_mode "$target_file" "$active_tmp_file"
         cp -p "$target_file" "$backup_path"
-        mv -f "$tmp_file" "$target_file"
+        mv -f "$active_tmp_file" "$target_file"
+        active_tmp_file=""
         echo "Updated $target_file (backup: $backup_path)"
     fi
 }

@@ -31,7 +31,8 @@ fixture() {
 test_registry_order_and_overrides() (
     fixture registry
     # shellcheck disable=SC2016
-    printf '%s\n' '# low to high' 'source.generic="$HOME/generic"' \
+    printf '%s\n' '# low to high' 'envmaker.checkout="/missing envmaker"' \
+        'source.generic="$HOME/generic"' 'dotfiles_release.checkout=/missing-release' \
         'source.personal="${HOME}/personal space ü:=x"' > "$CONFIG"
     dft_load_registry ''
     [[ "$DFT_MODE" == stack && "${DFT_SOURCE_IDS[*]}" == 'generic personal' ]] || fail 'config order'
@@ -57,11 +58,13 @@ test_registry_legacy_aliases_and_data() (
     fixture legacy
     local_key=''
     for local_key in dotfiles_dir dotfile_dir ''; do
+        printf '%s\n' 'envmaker.checkout="/missing envmaker"' > "$CONFIG"
         if [[ -n "$local_key" ]]; then
-            printf '%s="~/generic"\n' "$local_key" > "$CONFIG"
+            printf '%s="~/generic"\n' "$local_key" >> "$CONFIG"
         else
-            printf "'~/generic'\n" > "$CONFIG"
+            printf "'~/generic'\n" >> "$CONFIG"
         fi
+        printf '%s\n' 'dotfiles_release.checkout=/missing-release' >> "$CONFIG"
         dft_load_registry ''
         # shellcheck disable=SC2088
         [[ "$DFT_MODE" == legacy && "$DFT_LEGACY_ROOT" == '~/generic' ]] || fail 'legacy config syntax'

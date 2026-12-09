@@ -33,6 +33,19 @@ The legacy `dotfiles_dir=PATH`, `dotfile_dir=PATH`, and bare-path forms remain
 supported. Combining any legacy form with source entries in the same config
 fails, regardless of their order. Unrelated setting keys are ignored, as before.
 
+## Checkout metadata
+
+After a successful real `execstow stow`, `execstow restow`, or stack
+`migrate`, envmaker records the physical path of the running checkout as
+`envmaker.checkout="PATH"`. The key is metadata and does not select a source.
+Envmaker updates an existing registry atomically, preserves its mode and
+other entries, and removes duplicate `envmaker.checkout` lines. If the registry
+is missing, envmaker prints an informational message. A symlink, a registry
+owned by another user, or another write failure produces a warning and leaves
+the apply's exit status intact. Preview, inspection, removal, and recovery
+commands leave this key alone.
+If `migrate-names` performs a final reapply, that apply records the checkout.
+
 ## Invocation overrides
 
 Repeated `--source ID=PATH` arguments replace the entire configured list in

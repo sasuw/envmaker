@@ -53,7 +53,7 @@ home-relative target, even when package names or package paths differ.
 | Equal contents in both sources                       | Personal; contents are not compared |
 | Generic changed, personal retains an older fork copy | Personal                            |
 | Personal file removed or package inactive            | Generic, if still eligible          |
-| Upper file ignored by its package policy             | Lower eligible candidate            |
+| Upper file excluded by Git or Stow                   | Lower eligible candidate            |
 | Two packages in the same source                      | Error with both owners              |
 
 Removing an upper entry means inheritance, not suppression. File contents are
@@ -63,6 +63,23 @@ changes precedence; explicitly removing a source changes plan membership.
 [generation lifecycle](overlay_state.md#lifecycle).
 
 ## Ignore and resource policies
+
+When a registered source root is the physical top level of a Git worktree,
+the planner excludes its Git-ignored untracked entries before resolving overlay
+ownership. Git applies its standard rules, including nested `.gitignore` files,
+negations, checkout-local excludes and global excludes. Tracked entries,
+including tracked files inside an ignored directory, and unignored untracked
+entries are eligible under the Stow policy. A Git worktree source requires
+Git 2.34.1 or newer. Planning fails if the Git version is older or if Git
+cannot determine the exclusions. Sources without their own Git worktree use
+the Stow policy alone.
+
+The planner matches Git paths to directory entries by byte spelling. On
+macOS, Apple Git with `core.precomposeunicode=true` can report a composed
+(NFC) path for a decomposed (NFD) filename. If the spelling differs, an
+ignored untracked entry can remain eligible under the Stow policy. The
+[Git capture fixtures](../tests/fixtures/git-ignore/README.md) record the
+verified Linux behavior and the probe for collecting native captures.
 
 The planner loads the Stow executable at `/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow`
 (see [prerequisites](prerequisites.md)) with its own Perl interpreter

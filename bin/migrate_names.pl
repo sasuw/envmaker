@@ -155,18 +155,21 @@ sub preflight {
 
     my %plan = (config_action => 'none');
     if (-e $old_config || -l $old_config) {
+        my $old_config_dir = dirname($old_config);
         @plan{qw(config_bytes config_mode)} = read_regular_bytes($old_config, 'legacy config');
-        check_config_directory();
-        if (entry_stat($new_config)) {
+        if (lstat $new_config) {
             my ($new_config_bytes) = read_regular_bytes($new_config, 'new config');
             $plan{config_bytes} eq $new_config_bytes
                 or fail("Conflicting configuration files: $old_config and $new_config have different content");
+            my @old_dir = stat $old_config_dir or fail("Cannot stat $old_config_dir: $!");
+            my @new_dir = stat $new_config_dir or fail("Cannot stat $new_config_dir: $!");
+            ($old_dir[0] != $new_dir[0] || $old_dir[1] != $new_dir[1])
+                or fail("Conflicting configuration paths: $old_config and $new_config name the same directory entry");
             $plan{config_action} = 'remove_duplicate_old';
         } else {
             check_config_move_destination();
             $plan{config_action} = 'move';
         }
-        my $old_config_dir = dirname($old_config);
         -w $old_config_dir && -x $old_config_dir
             or fail("Cannot remove $old_config: legacy config directory must be writable and searchable: $old_config_dir");
     }

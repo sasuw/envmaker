@@ -746,6 +746,100 @@ test_failing_post_stow_hook_warns_but_preserves_stow_status() {
     assert_contains "$output" "Linked ${test_home}/.testrc" "the stow result must still be reported"
 }
 
+test_checkout_registration_applies_only() (
+    local work home root config mode key action checkout entry
+    work=$(mktemp -d "$TMPDIR/case.XXXXXX")
+    checkout="$work/envmaker with 'single' and \"double\" quotes"
+    mkdir -p "$checkout"
+    cp -R "$REPO_ROOT/bin" "$REPO_ROOT/templates" "$ENVMAKER_SH" "$checkout/"
+    ln -s "$checkout" "$work/tool alias"
+    entry="envmaker.checkout=\"$checkout\""
+    root="$work/dotfiles"
+    mkdir -p "$root/common/app" "$root/parts"
+    printf 'payload\n' >"$root/common/app/.rc"
+    cd "$work"
+
+    run_envmaker() {
+        with_test_home "$home" env XDG_CONFIG_HOME=xdg bash "$work/tool alias/envmaker.sh" "$@" </dev/null
+    }
+
+    for mode in legacy stack; do
+        home="$work/$mode-home"
+        mkdir -p "$home" xdg/envmaker
+        config=xdg/envmaker/config
+        key=dotfiles_dir
+        [[ "$mode" != stack ]] || key=source.generic
+        for action in stow restow; do
+            printf '# comment\r\n\n  envmaker.checkout = /old\r\n%s=%s\nwriter.default_source=generic\n  envmaker.checkout=/duplicate\ndotfiles_release.checkout=/custom' \
+                "$key" "$root" >"$config"
+            cp "$config" before
+            chmod 640 "$config"
+            run_envmaker --yes --dry-run execstow "$action" >/dev/null
+            cmp before "$config" || fail "$mode $action preview changed the registry"
+            run_envmaker --yes execstow "$action" >/dev/null
+            printf '# comment\r\n\n%s\r\n%s=%s\nwriter.default_source=generic\ndotfiles_release.checkout=/custom' \
+                "$entry" "$key" "$root" >expected
+            cmp expected "$config" || fail "$mode $action did not replace metadata in place"
+            perl -e 'exit(((stat($ARGV[0]))[2] & 0777) != 0640)' "$config" ||
+                fail "$mode $action changed the registry mode"
+            [[ -L "$home/.rc" ]] || fail "$mode $action did not link the fixture"
+        done
+
+        printf '%s=%s\nenvmaker.checkout=/stale\n' "$key" "$root" >"$config"
+        cp "$config" before
+        run_envmaker listdirs >/dev/null
+        run_envmaker ls >/dev/null
+        run_envmaker --dry-run init "$work/new-$mode" >/dev/null
+        run_envmaker recover inspect >/dev/null 2>&1 || [[ $? -eq 2 ]]
+        run_envmaker --yes execstow delete >/dev/null
+        cmp before "$config" || fail "$mode non-apply command rewrote the registry"
+
+        if run_envmaker execstow stow >/dev/null 2>&1; then
+            fail "$mode unconfirmed apply must fail"
+        fi
+        cmp before "$config" || fail "$mode failed apply rewrote the registry"
+        ln -s "$work/unmanaged" "$home/.rc"
+        if run_envmaker execstow restow >/dev/null 2>&1; then
+            fail "$mode conflicting restow must fail"
+        fi
+        cmp before "$config" || fail "$mode conflicting restow rewrote the registry"
+    done
+
+    home="$work/migrate-home"
+    mkdir -p "$home"
+    printf '%s=%s\n' dotfiles_dir "$root" >"$config"
+    run_envmaker --yes execstow stow >/dev/null
+    printf 'source.generic=%s' "$root" >"$config"
+    cp "$config" before
+    run_envmaker --dry-run migrate --from generic >/dev/null
+    cmp before "$config" || fail 'migration preview changed the registry'
+    run_envmaker --yes migrate --from generic >/dev/null
+    printf 'source.generic=%s\n%s\n' "$root" "$entry" >expected
+    cmp expected "$config" || fail 'migration did not append metadata after the source'
+)
+
+test_checkout_registration_missing_and_symlinked_registry() (
+    local work home root config output
+    work=$(mktemp -d "$TMPDIR/case.XXXXXX")
+    home="$work/home"
+    root="$work/dotfiles"
+    config="$home/.config/envmaker/config"
+    mkdir -p "$root/common/app" "$root/parts" "$home"
+    printf 'payload\n' >"$root/common/app/.rc"
+
+    output=$(with_test_home "$home" bash "$ENVMAKER_SH" --dotfiles-dir "$root" execstow restow 2>&1)
+    assert_contains "$output" 'checkout registration skipped because' 'missing registry must be reported'
+    [[ ! -e "$config" && -L "$home/.rc" ]] || fail 'override apply must link without creating a registry'
+
+    mkdir -p "${config%/*}"
+    printf 'untouched\n' >"$work/registry"
+    ln -s "$work/registry" "$config"
+    output=$(with_test_home "$home" bash "$ENVMAKER_SH" --dotfiles-dir "$root" execstow restow 2>&1)
+    assert_contains "$output" 'registry is a symlink' 'symlinked registry must be refused'
+    [[ -L "$config" && -L "$home/.rc" ]] || fail 'registration refusal must preserve the symlink and apply'
+    assert_file_content "$work/registry" untouched 'symlink target must stay untouched'
+)
+
 test_del_non_interactive_without_and_with_yes() {
     local tmpdir
     local test_home
@@ -992,6 +1086,46 @@ test_completion_import_stops_before_stow_on_inspection_failure() {
     assert_no_unfold_leftovers "$completion_home"
 }
 
+test_completion_import_cleans_up_when_preparation_is_interrupted() {
+    local tmpdir run_tmpdir shim_dir output result
+
+    tmpdir=$(mktemp -d "$TMPDIR/case.XXXXXX")
+    setup_completion_fixture "$tmpdir"
+    run_tmpdir="$tmpdir/run-tmp"
+    shim_dir="$tmpdir/perl"
+    mkdir -p "$run_tmpdir" "$shim_dir"
+    printf 'keep\n' > "$run_tmpdir/sentinel.txt"
+    cat > "$shim_dir/InterruptPrepare.pm" <<'EOF'
+package InterruptPrepare;
+use strict;
+use warnings;
+
+if ($0 =~ m{/stow_prepare\.pl\z}) {
+    while (@ARGV > 1) {
+        if ($ARGV[0] eq '--report' && -f $ARGV[1]) {
+            warn "interrupting active preparation\n";
+            kill('TERM', getppid()) or die "failed to signal completion importer: $!";
+            exit 0;
+        }
+        shift @ARGV;
+    }
+    die "missing preparation report";
+}
+1;
+EOF
+
+    result=0
+    output=$(with_test_home "$completion_home" env TMPDIR="$run_tmpdir" \
+        PERL5LIB="$shim_dir" PERL5OPT=-MInterruptPrepare ENVMAKER_STOW_EXEC=/bin/false \
+        bash "$ADD_COMPLETION_SH" printf < "$completion_input" 2>&1) || result=$?
+    [[ "$result" == 143 ]] || fail "interrupted completion import returned $result (output: $output)"
+    assert_contains "$output" "interrupting active preparation" "the signal must arrive with the preparation report present"
+    assert_contains "$output" "Saved Zsh completion: $completion_source" "the save diagnostic must survive interruption"
+    cmp -s "$completion_input" "$completion_source" || fail "interruption must keep the saved completion"
+    [[ "$(<"$run_tmpdir/sentinel.txt")" == keep ]] || fail "interruption must keep the unrelated sentinel"
+    assert_tmpdir_only_sentinel "$run_tmpdir" sentinel.txt "interrupted completion import"
+}
+
 test_restow_stops_before_stow_on_inspection_failure() {
     local tmpdir
     local test_home
@@ -1181,6 +1315,56 @@ EOF
     assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "injected second snapshot allocation failure"
     sentinel_content="$(<"${run_tmpdir}/sentinel.txt")"
     [[ "$sentinel_content" == "keep" ]] || fail "unrelated sentinel content must stay unchanged"
+}
+
+test_release_temp_file_preserves_registry_on_sigterm() {
+    local tmpdir
+    local run_tmpdir
+    local helper_source
+    local stdout_file
+    local status=0
+    local sentinel_content
+
+    tmpdir="$(mktemp -d "$TMPDIR/case.XXXXXX")"
+    run_tmpdir="$tmpdir/run tmp"
+    helper_source="$tmpdir/temp_helpers.sh"
+    stdout_file="$tmpdir/stdout"
+    mkdir -p "$run_tmpdir"
+    printf 'keep\n' > "$run_tmpdir/sentinel.txt"
+    sed '/^usage() {$/,$d' "$ENVMAKER_SH" > "$helper_source"
+
+    TMPDIR="$run_tmpdir" bash -s -- "$helper_source" > "$stdout_file" <<'BASH' || status=$?
+source "$1"
+create_temp_file first
+create_temp_file second
+release_temp_file "$first"
+[[ ! -e "$first" && -f "$second" ]]
+[[ ${#ENVMAKER_TEMP_FILES[@]} -eq 1 && ${ENVMAKER_TEMP_FILES[0]} == "$second" ]]
+release_temp_file "$second"
+[[ ! -e "$second" && ${#ENVMAKER_TEMP_FILES[@]} -eq 0 ]]
+BASH
+    [[ $status -eq 0 ]] || fail "normal release must remove each file and update the registry (got $status)"
+    [[ ! -s "$stdout_file" ]] || fail "normal release must leave stdout empty"
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "normal release"
+
+    TMPDIR="$run_tmpdir" bash -s -- "$helper_source" > "$stdout_file" <<'BASH' || status=$?
+source "$1"
+create_temp_file first
+create_temp_file second
+trap '
+    if [[ ${FUNCNAME[0]:-} == release_temp_file && $BASH_COMMAND == "((\${#remaining[@]} > 0))" ]]; then
+        trap - DEBUG
+        kill -TERM "$$"
+    fi
+' DEBUG
+release_temp_file "$first"
+exit 99
+BASH
+    [[ $status -eq 143 ]] || fail "SIGTERM inside release_temp_file must exit 143 (got $status)"
+    [[ ! -s "$stdout_file" ]] || fail "SIGTERM cleanup must leave stdout empty"
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "SIGTERM during release"
+    sentinel_content="$(<"$run_tmpdir/sentinel.txt")"
+    [[ "$sentinel_content" == keep ]] || fail "unrelated sentinel content must stay unchanged"
 }
 
 test_restow_cleans_up_temp_files_on_sigterm() {
@@ -2043,6 +2227,55 @@ assert_stow_not_run() {
         assert_contains "$fx_output" "Stopped before Stow" "${context}: execstow must stop before Stow"
     fi
     [[ ! -L "${fx_home}/${fx_top}/pkgfile" ]] || fail "${context}: nothing may be linked"
+}
+
+test_backup_hard_link_unavailable() {
+    local command
+    for command in stow restow; do
+        fold_fixture "$command"
+        mkdir -p "${fx_home}/${fx_top}"
+        printf 'original\n' > "${fx_home}/${fx_top}/pkgfile"
+        printf 'older backup\n' > "${fx_home}/${fx_top}/pkgfile.orig"
+        fold_run PERL5OPT="-I${REPO_ROOT}/tests -MStowPrepareFault" \
+            DFT_PREPARE_FAULT=backup-unavailable DFT_PREPARE_FAULT_NAME=pkgfile
+        assert_stow_not_run "$command hard link unavailable"
+        assert_file_content "${fx_home}/${fx_top}/pkgfile" original "the source stays"
+        assert_file_content "${fx_home}/${fx_top}/pkgfile.orig" "older backup" "the older backup stays"
+        assert_absent "${fx_home}/${fx_top}/pkgfile.orig.1" "no fallback backup was made"
+        assert_contains "$fx_output" "move the conflict aside" "the error gives a way to retry"
+    done
+}
+
+test_backup_creates_no_clobber_link() {
+    local command
+    for command in stow restow; do
+        fold_fixture "$command"
+        mkdir -p "${fx_home}/${fx_top}"
+        printf 'original\n' > "${fx_home}/${fx_top}/pkgfile"
+        fold_run PERL5OPT="-I${REPO_ROOT}/tests -MStowPrepareFault" \
+            DFT_PREPARE_FAULT=backup-occupied DFT_PREPARE_FAULT_NAME=pkgfile
+        assert_stow_not_run "$command backup destination became occupied"
+        assert_file_content "${fx_home}/${fx_top}/pkgfile" original "the source stays"
+        assert_file_content "${fx_home}/${fx_top}/pkgfile.orig" human "the arriving backup stays"
+        assert_contains "$fx_output" "move the conflict aside" "the error gives a way to retry"
+    done
+}
+
+test_backup_rechecks_source_before_unlink() {
+    local command
+    for command in stow restow; do
+        fold_fixture "$command"
+        mkdir -p "${fx_home}/${fx_top}"
+        printf 'original\n' > "${fx_home}/${fx_top}/pkgfile"
+        fold_run PERL5OPT="-I${REPO_ROOT}/tests -MStowPrepareFault" \
+            DFT_PREPARE_FAULT=backup-source-replaced DFT_PREPARE_FAULT_NAME=pkgfile
+        assert_stow_not_run "$command source replaced after link"
+        assert_file_content "${fx_home}/${fx_top}/pkgfile" human "the replacement stays"
+        assert_file_content "${fx_home}/${fx_top}/pkgfile.orig" original "the backup stays"
+        [[ "${fx_home}/${fx_top}/pkgfile.orig" -ef "${fx_home}/${fx_top}/pkgfile.moved" ]] \
+            || fail "$command: the backup must be a hard link to the original"
+        assert_contains "$fx_output" "source changed during the backup" "the error names the changed source"
+    done
 }
 
 # Prints type, exact link text, mode and contents of PATH and everything below
@@ -4119,6 +4352,9 @@ test_config_file_sets_dotfiles_directory
 test_dotfiles_directory_argument_is_required_without_config
 test_dotfiles_directory_argument_sets_dotfiles_directory
 test_backup_scan_recursively_checks_nested_package_files
+test_backup_hard_link_unavailable
+test_backup_creates_no_clobber_link
+test_backup_rechecks_source_before_unlink
 test_restow_preserves_files_reached_through_folded_directory_symlinks
 test_restow_unfolds_directory_symlink_owned_by_another_part
 test_restow_does_not_fold_new_directories
@@ -4135,14 +4371,18 @@ test_confirm_continue_helper_directly
 test_del_non_interactive_without_and_with_yes
 test_post_stow_hooks_run_after_real_stow_only
 test_failing_post_stow_hook_warns_but_preserves_stow_status
+test_checkout_registration_applies_only
+test_checkout_registration_missing_and_symlinked_registry
 test_completion_import_keeps_shellinclude_real_in_fresh_home
 test_completion_import_unfolds_fold_owned_by_another_package
 test_completion_import_refuses_external_directory_symlink
 test_completion_import_refuses_regular_file_conflict
 test_completion_import_stops_before_stow_on_inspection_failure
+test_completion_import_cleans_up_when_preparation_is_interrupted
 test_restow_stops_before_stow_on_inspection_failure
 test_restow_cleans_up_temp_files_when_stow_fails
 test_restow_cleans_up_first_snapshot_when_second_allocation_fails
+test_release_temp_file_preserves_registry_on_sigterm
 test_restow_cleans_up_temp_files_on_sigterm
 test_non_zero_exit_omits_err_trap_trace
 test_execstow_reports_conflicts_of_all_parts_in_one_run
@@ -4177,6 +4417,7 @@ done
 bash "${REPO_ROOT}/tests/source_registry_regression.sh"
 perl "${REPO_ROOT}/tests/overlay_planner_regression.pl"
 perl "${REPO_ROOT}/tests/overlay_state_regression.pl"
+perl "${REPO_ROOT}/tests/removal_ledger_test.pl"
 perl "${REPO_ROOT}/tests/migrate_names_regression.pl"
 bash "${REPO_ROOT}/tests/init_repo_regression.sh"
 bash "${REPO_ROOT}/tests/add_zsh_completion_regression.sh"

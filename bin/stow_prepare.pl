@@ -41,7 +41,7 @@
 use strict;
 use warnings;
 use Cwd ();
-use Errno qw(EEXIST ENOENT ENOTDIR EPERM EXDEV);
+use Errno qw(EEXIST ENOENT ENOTDIR);
 use Fcntl qw(S_ISDIR S_ISLNK S_ISREG S_IMODE);
 use File::Basename ();
 use lib File::Basename::dirname(__FILE__);
@@ -395,6 +395,8 @@ sub back_up {
     my $backup_label = "$label$suffix";
     $backups++;
     if ($opt{preview}) {
+        # Check and preview model a successful backup at the same name as
+        # the real walk. Testing link support would modify the target.
         $virtual{$rel} = 'absent';
         $virtual{"$rel$suffix"} = 'file';
         push @pending_backups, [$current_package, $rel, "$rel$suffix"];
@@ -403,18 +405,17 @@ sub back_up {
         return;
     }
     print "Backing up existing file $bold$label$boldend to $bold$backup_label$boldend\n";
-    # link() refuses an existing backup name; rename() is the fallback for
-    # file systems without hard links, after the name was found free.
-    if (link $name, $backup) {
-        my @copy = lstat $backup;
-        same_node(\@copy, $file_stat)
-            or fail("$label changed during the backup; both $label and $backup_label were kept");
-        unlink $name or fail("cannot remove $label after linking its backup: $!");
-    } elsif ($! == EPERM || $! == EXDEV || $!{EOPNOTSUPP} || $!{ENOTSUP} || $!{EMLINK}) {
-        rename $name, $backup or fail("cannot back up $label: $!");
-    } else {
-        fail("cannot back up $label: $!");
-    }
+    # link() refuses an occupied backup name. A plain rename would overwrite
+    # an entry that arrived after next_backup_name checked the destination.
+    link($name, $backup) or fail("cannot hard-link $label to $backup_label: $!. To retry, move the conflict aside.");
+    my @copy = lstat $backup;
+    same_node(\@copy, $file_stat)
+        or fail("backup identity changed for $label; inspect $label and $backup_label before retrying");
+    my @source = lstat $name;
+    same_node(\@source, $file_stat)
+        or fail("source changed during the backup of $label; backup retained at $backup_label");
+    # The checked parent is held as cwd, but unlink still resolves the leaf.
+    unlink $name or fail("cannot remove $label after linking its backup: $!");
 }
 
 # Walk the package directory PACKAGE_DIR, whose target directory is REL

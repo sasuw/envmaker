@@ -187,16 +187,23 @@ DFT_WRITE_TARGETS=("$completion_file")
 dft_guard_legacy_entry "$dry_run" "$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/add-zsh-completion.sh" "${ORIGINAL_ARGS[@]}"
 dft_check_stack_enabled || exit 1
 
-input_file=$(mktemp "${TMPDIR:-/tmp}/envmaker-completion.XXXXXX")
+input_file=""
 destination_tmp=""
+prepare_report=""
 cleanup() {
-    rm -f "$input_file"
-    if [[ -n "$destination_tmp" ]]; then
-        rm -f "$destination_tmp"
-    fi
+    local temporary
+    for temporary in "$input_file" "$destination_tmp" "$prepare_report"; do
+        if [[ -n "$temporary" ]]; then
+            rm -f -- "$temporary" || :
+        fi
+    done
 }
 trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
+input_file=$(mktemp "${TMPDIR:-/tmp}/envmaker-completion.XXXXXX")
 cat > "$input_file"
 [[ -s "$input_file" ]] || fail "No completion content received on standard input"
 
@@ -240,10 +247,10 @@ if [[ $run_stow -eq 1 ]]; then
         completion_stow_dir="$dotfiles_dir/parts/application/$command_name"
         prepare_report=$(mktemp "${TMPDIR:-/tmp}/envmaker-prepare.XXXXXX")
         if ! dft_prepare_legacy_stow "$dotfiles_dir" "$completion_stow_dir" "$HOME" 0 0 0 "$prepare_report" completions; then
-            rm -f "$prepare_report"
             fail "The completion was saved, but a target path in $HOME could not be inspected or prepared; GNU Stow did not run"
         fi
-        rm -f "$prepare_report"
+        rm -f -- "$prepare_report"
+        prepare_report=""
         if ! (
             cd "$completion_stow_dir"
             "$stow_exec" --verbose=0 --no-folding --target="$HOME" --restow completions

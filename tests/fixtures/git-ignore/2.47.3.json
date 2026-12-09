@@ -1,0 +1,56 @@
+{
+   "captured_at" : "2026-12-09T18:08:07Z",
+   "cases" : {
+      "bare" : {
+         "exit" : 128,
+         "stderr" : "fatal: this operation must be run in a work tree\n",
+         "stdout" : ""
+      },
+      "corrupt_index" : {
+         "exit" : 128,
+         "stderr" : "fatal: .git/index: index file smaller than expected\n",
+         "stdout" : ""
+      },
+      "empty_inventory" : {
+         "exit" : 0,
+         "stderr" : "",
+         "stdout" : ""
+      },
+      "enclosing_worktree" : {
+         "exit" : 0,
+         "stderr" : "",
+         "stdout" : "/PROBE/repo\n"
+      },
+      "ignored_paths" : {
+         "exit" : 0,
+         "stderr" : "",
+         "stdout" : "line\nbreak.pyc\u0000mixed/x.pyc\u0000nested/drop\u0000only-artifacts/\u0000only-artifacts/x.pyc\u0000tracked/deep/\u0000wholly/\u0000"
+      },
+      "non_git" : {
+         "exit" : 128,
+         "stderr" : "fatal: not a git repository (or any of the parent directories): .git\n",
+         "stdout" : ""
+      },
+      "precompose_unicode" : {
+         "exit" : 0,
+         "stderr" : "",
+         "stdout" : "cafe\u00cc\u0081.pyc\u0000"
+      },
+      "unreadable_ignore" : {
+         "exit" : 0,
+         "stderr" : "warning: unable to access '.gitignore': Permission denied\n",
+         "stdout" : ""
+      },
+      "version" : {
+         "exit" : 0,
+         "stderr" : "",
+         "stdout" : "git version 2.47.3\n"
+      },
+      "worktree" : {
+         "exit" : 0,
+         "stderr" : "",
+         "stdout" : "/PROBE/repo\n"
+      }
+   },
+   "platform" : "Linux x86_64"
+}

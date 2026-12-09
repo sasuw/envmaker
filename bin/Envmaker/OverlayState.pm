@@ -3,6 +3,7 @@ use strict;
 use warnings;
 use Cwd qw(abs_path);
 use Digest::SHA qw(sha256_hex);
+use Errno qw(ENOENT);
 use Fcntl qw(:DEFAULT :mode);
 use File::Basename qw(dirname basename);
 use File::Spec;
@@ -699,11 +700,21 @@ sub _legacy_fold {
     }
     return;
 }
+sub _migration_lstat {
+    my ($path) = @_;
+    my @stat = lstat $path;
+    @stat || $! == ENOENT or fail("Cannot inspect migration path $path: $!");
+    return @stat;
+}
+sub _same_migration_node {
+    my ($observed, $expected) = @_;
+    return @$observed && $observed->[0] == $expected->[0] && $observed->[1] == $expected->[1];
+}
 sub _migration_inventory {
     my ($self, $plan, $from) = @_;
     my ($source_record) = grep { $_->{id} eq $from } @{$plan->{sources}};
     $source_record or fail('Migration requires --from with a registered source ID');
-    my (%candidates, %links);
+    my (%candidates, %links, %observed);
     for my $entry (@{$plan->{targets}}) {
         for my $owner ($entry->{owner}, @{$entry->{shadowed}}) {
             next unless $owner->{source_id} eq $from;
@@ -719,16 +730,21 @@ sub _migration_inventory {
         for my $i (0 .. $#parts) {
             $prefix .= (length($prefix) ? '/' : '') . $parts[$i];
             my $path = "$self->{home}/$prefix";
-            last unless exists_entry($path);
-            if (-l $path) {
+            my @stat = _migration_lstat($path);
+            last unless @stat;
+            if (S_ISLNK($stat[2])) {
                 my $source = $entry;
                 $source = dirname($source) for $i + 1 .. $#parts;
                 my $text = $self->_stow_link_text(dirname($package_directory), basename($package_directory), $prefix);
-                readlink($path) eq $text or fail("Migration refuses unrelated link: $path");
-                $links{u($prefix)} = { text => u($text), source_entry => u($source), folded => $i < $#parts ? 1 : 0 };
+                my $current = readlink $path;
+                defined $current && $current eq $text or fail("Migration refuses unrelated link: $path");
+                my $name = u($prefix);
+                $observed{$name} ||= \@stat;
+                _same_migration_node(\@stat, $observed{$name}) or fail("Migration link was replaced: $path");
+                $links{$name} = { text => u($text), source_entry => u($source), folded => $i < $#parts ? 1 : 0 };
                 last;
             }
-            -d $path && $i < $#parts or fail("Migration preserves replacement/conflicting structure: $path");
+            S_ISDIR($stat[2]) && $i < $#parts or fail("Migration preserves replacement/conflicting structure: $path");
         }
     }
     # A folded link exposes its entire subtree. Refuse to discard ignored or
@@ -754,7 +770,7 @@ sub _migration_inventory {
         };
         $scan->(b($links{$name}{source_entry}), b($name)); undef $scan;
     }
-    return { from => $from, links => \%links };
+    return ({ from => $from, links => \%links }, \%observed);
 }
 sub migrate {
     my ($self, $discover, $from, $preview) = @_;
@@ -764,23 +780,48 @@ sub migrate {
     !$old->{generation} or fail('Migration requires a target without an applied stack generation');
     my $plan = $discover->();
     $self->_validate_plan($plan);
-    $self->{migration} = $self->_migration_inventory($plan, $from);
+    # Keep the original inodes for this run only. Existing recovery journals
+    # record link text, and restore can recreate a link with a new inode.
+    local $self->{migration_observed};
+    ($self->{migration}, $self->{migration_observed}) = $self->_migration_inventory($plan, $from);
     my $empty = { targets => [], sources => [] };
     my $parents = $self->_check_targets($old, {}, $empty, $plan, 0);
     return { kind => 'overlay-migration-preview', stow_simulation => JSON::PP::false,
         migration => $self->{migration}, plan => $plan } if $preview;
     return $self->_start($old, $empty, $plan, $parents, 'stow');
 }
+sub _migration_target_stat {
+    my ($self, $target, $parents) = @_;
+    # At a removal boundary every ancestor must be a real directory, even
+    # if planning would recognize it as a legacy fold and stop its walk.
+    local $self->{migration};
+    $self->_parents($target, $parents);
+    return _migration_lstat("$self->{home}/$target");
+}
+sub _verified_legacy_link {
+    my ($self, $name, $parents, $original) = @_;
+    my $target = normalized($name);
+    my $path = "$self->{home}/$target";
+    my @observed = $self->_migration_target_stat($target, $parents);
+    return unless @observed;
+    my $text = S_ISLNK($observed[2]) ? readlink($path) : undef;
+    if (!defined $text || $text ne b($self->{migration}{links}{$name}{text})) {
+        fail("Migration link was replaced: $path") if $original;
+        return; # Recovery can also see a generated link or a real directory.
+    }
+    my @current = $self->_migration_target_stat($target, $parents);
+    _same_migration_node(\@current, \@observed)
+        && (!$original || _same_migration_node(\@current, $original))
+        or fail("Migration link was replaced: $path");
+    return $path;
+}
 sub _remove_legacy {
     my ($self) = @_;
     $self->_journal('migration-unlinking');
     my $parents = _recorded_parents($self->{pending}, 'parents_before');
     for my $name (sort keys %{$self->{migration}{links}}) {
-        my $path = "$self->{home}/" . normalized($name);
-        $self->_parents(normalized($name), $parents);
-        next unless exists_entry($path);
-        -l $path && readlink($path) eq b($self->{migration}{links}{$name}{text})
-            or fail("Migration link was replaced: $path");
+        my $path = $self->_verified_legacy_link($name, $parents, $self->{migration_observed}{$name});
+        next unless defined $path;
         unlink($path) or fail("Cannot unlink recorded migration link: $path");
         $self->_point('migration-unlink');
     }
@@ -793,12 +834,13 @@ sub _restore_legacy {
         my $target = normalized($name);
         my $path = "$self->{home}/$target";
         my $record = $self->{migration}{links}{$name};
-        $self->_parents($target, $parents);
-        if (exists_entry($path)) {
-            next if -l $path && readlink($path) eq b($record->{text});
+        my @stat = $self->_migration_target_stat($target, $parents);
+        if (@stat) {
+            my $text = S_ISLNK($stat[2]) ? readlink($path) : undef;
+            next if defined $text && $text eq b($record->{text});
             # Stow only leaves real directories here when unfolding a legacy
             # folded link. Remove empty planned directories, deepest first.
-            if ($record->{folded} && -d $path && !-l $path) {
+            if ($record->{folded} && S_ISDIR($stat[2])) {
                 my %directories = ($target => 1);
                 for my $entry (@{$self->{pending}{plan}{targets}}) {
                     my $parent = dirname(normalized($entry->{target}));
@@ -808,10 +850,17 @@ sub _restore_legacy {
                         $parent = dirname($parent);
                     }
                 }
+                # Check descendants against the root we observed above, as
+                # well as against the ancestors recorded in the journal.
+                my %restore_parents = (%$parents, $name => [@stat[0, 1]]);
                 for my $directory (sort { length($b) <=> length($a) } keys %directories) {
                     my $full = "$self->{home}/$directory";
-                    next unless exists_entry($full);
-                    -d $full && !-l $full && rmdir($full) or fail("Migration restore preserves nonempty/replaced directory: $full");
+                    my @observed = $directory eq $target ? @stat : $self->_migration_target_stat($directory, \%restore_parents);
+                    next unless @observed;
+                    my @current = $self->_migration_target_stat($directory, \%restore_parents);
+                    S_ISDIR($observed[2]) && _same_migration_node(\@current, \@observed)
+                        or fail("Migration restore found a changed entry at a planned directory: $full");
+                    rmdir($full) or fail("Migration restore cannot remove planned directory $full: $!");
                 }
             } else { fail("Migration restore preserves replacement: $path"); }
         }
@@ -824,11 +873,9 @@ sub _remove_legacy_present {
     $self->_journal('migration-reconciling');
     my $parents = _recorded_parents($self->{pending}, 'parents_before');
     for my $name (sort keys %{$self->{migration}{links}}) {
-        my $path = "$self->{home}/" . normalized($name);
-        $self->_parents(normalized($name), $parents);
-        if (-l $path && readlink($path) eq b($self->{migration}{links}{$name}{text})) {
-            unlink($path) or fail("Cannot remove recorded legacy link: $path");
-        }
+        my $path = $self->_verified_legacy_link($name, $parents);
+        next unless defined $path;
+        unlink($path) or fail("Cannot remove recorded legacy link: $path");
     }
 }
 sub rebind_device {

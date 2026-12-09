@@ -33,6 +33,8 @@ utility, Perl overlay, name migration, and fixture lifecycle suites. In the
 exported tree, `scripts/check_public.sh` runs `tests/public_smoke.py` and then
 the full `tests/envmaker_regression.sh` suite.
 
+Private release automation has separate workflow and parity coverage.
+
 ## Cleanup and diagnosis
 
 Each suite allocates a fresh private root beneath `TMPDIR` (or the platform's

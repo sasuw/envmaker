@@ -2,7 +2,7 @@
 use strict;
 use warnings;
 use Cwd qw(abs_path getcwd);
-use Encode qw(decode FB_CROAK);
+use Encode qw(decode encode FB_CROAK);
 use File::Basename qw(dirname);
 use File::Find;
 use File::Path qw(make_path);
@@ -186,6 +186,178 @@ subtest 'ignore precedence matches real Stow for crossed local/global policies' 
     is(get_plan($f)->{targets}[0]{owner}{source_id}, 'generic', 'ignored upper entry does not hide lower');
     write_file("$f->{personal}/common/upper/.stow-local-ignore", "[invalid\n");
     rejected($f, qr/Invalid ignore policy.*upper/s);
+};
+
+subtest 'Git ignore selection is source-local and precedes overlay ownership' => sub {
+    my $f = fixture();
+    my $upper = "$f->{personal}/common/upper";
+    my $lower = "$f->{generic}/common/lower";
+    my $home = $f->{env}{HOME};
+    my $odd_name = "odd path\nname.pyc";
+    command_ok($f, 'git', '-C', $f->{personal}, 'init', '--quiet');
+    write_file("$f->{personal}/.gitignore",
+        "__pycache__/\n*.pyc\n/common/upper/empty/\n/common/inactive/\n/parts/artifacts/\n");
+    write_file("$f->{personal}/.git/info/exclude", "checkout-local\n");
+    write_file("$f->{env}{XDG_CONFIG_HOME}/git/ignore", "global-artifact\n");
+    write_file("$f->{generic}/.gitignore", "__pycache__/\n*.pyc\n");
+    write_file("$upper/.stow-local-ignore", '^/\.gitignore$' . "\nstow-excluded\n");
+    write_file("$home/.stow-global-ignore", "plain\n");
+    write_file("$upper/nested/.gitignore", "*\n!keep.pyc\n");
+    for my $name ('plain', 'README.md', 'stow-excluded', 'nested/keep.pyc', 'nested/discard',
+            'checkout-local', 'global-artifact', 'empty/__pycache__/x.pyc',
+            '__pycache__/x.pyc', '__pycache__/tracked.pyc', 'tracked.pyc',
+            'only-artifacts/x.pyc', $odd_name) {
+        write_file("$upper/$name", 'personal');
+    }
+    command_ok($f, 'git', '-C', $f->{personal}, 'add', '-f', '--',
+        map { "common/upper/$_" } qw(tracked.pyc __pycache__/tracked.pyc stow-excluded));
+    write_file("$f->{personal}/common/inactive/.stow-local-ignore", "[invalid\n");
+    write_file("$f->{personal}/parts/artifacts/pkg/ignored-by-ancestor", 'personal');
+    write_file("$f->{personal}/rules/artifacts", "#!/bin/sh\nexit 0\n");
+    chmod 0755, "$f->{personal}/rules/artifacts" or die $!;
+    symlink 'missing', "$upper/ignored-broken.pyc" or die $!;
+    write_file("$lower/__pycache__/x.pyc", 'generic');
+    write_file("$lower/empty", 'generic');
+
+    my $personal = JSON::PP->new->utf8->decode(command_ok($f, 'bash', "$repo/envmaker.sh",
+        '--source', "personal=$f->{personal}", 'plan'));
+    my @expected = sort qw(plain README.md nested/keep.pyc __pycache__/tracked.pyc tracked.pyc);
+    is_deeply([map { $_->{target} } @{$personal->{targets}}], \@expected,
+        'single-source CLI keeps tracked and negated entries subject to the local Stow policy');
+    ok(!grep($_->{target} eq 'only-artifacts', @{$personal->{directories}}),
+        'untracked directory containing only ignored files is pruned from the plan');
+    ok(!defined $personal->{sources}[0]{git}{commit} && $personal->{sources}[0]{git}{dirty},
+        'Git ignore policy applies before the first commit');
+    is_deeply([map { $_->{package_relative} } @{$personal->{packages}}], ['common/upper'],
+        'ignored packages and packages under ignored ancestors are skipped');
+
+    my $stack = get_plan($f);
+    my %targets = map { $_->{target} => $_ } @{$stack->{targets}};
+    is($targets{'__pycache__/x.pyc'}{owner}{source_id}, 'generic', 'ignored upper file reveals lower owner');
+    is_deeply($targets{'__pycache__/x.pyc'}{shadowed}, [], 'ignored upper file never becomes a candidate');
+    is($targets{'empty'}{owner}{source_id}, 'generic', 'ignored directory cannot cause a structural collision');
+
+    command_ok($f, 'git', '-C', $f->{root}, 'init', '--quiet');
+    my $nested_root = get_plan($f);
+    is_deeply($nested_root->{targets}, $stack->{targets}, 'an enclosing Git repo does not filter a registered subdirectory');
+    is_deeply($nested_root->{sources}[0]{git}, { commit => undef, dirty => undef },
+        'registered subdirectory has no Git provenance');
+};
+
+subtest 'indeterminate Git source and ignore queries fail closed' => sub {
+    my $f = fixture();
+    write_file("$f->{personal}/common/upper/local.pyc", 'artifact');
+    write_file("$f->{personal}/.git", 'invalid gitfile');
+    rejected($f, qr/Cannot determine source Git worktree/);
+    unlink "$f->{personal}/.git" or die $!;
+    command_ok($f, 'git', '-C', $f->{personal}, 'init', '--quiet');
+    SKIP: {
+        skip 'root can read files regardless of permissions', 4 if $> == 0;
+        my $ignore = "$f->{personal}/.gitignore";
+        write_file($ignore, "*.pyc\n");
+        chmod 0, $ignore or die $!;
+        rejected($f, qr/Cannot read source Git ignore rules/);
+        chmod 0644, $ignore or die $!;
+    }
+    write_file("$f->{personal}/.git/index", 'invalid index');
+    rejected($f, qr/Cannot read source Git ignore rules/);
+};
+
+subtest 'Git worktree planning enforces the supported Git version' => sub {
+    my $f = fixture();
+    my $bin = "$f->{root}/bin";
+    # Synthetic version responses. Every repository query still runs real Git.
+    write_file("$bin/git", <<'GIT');
+#!/usr/bin/env perl
+use strict;
+use warnings;
+if (@ARGV == 1 && $ARGV[0] eq '--version') {
+    print "git version $ENV{TEST_GIT_VERSION}\n";
+    exit 0;
+}
+$ENV{PATH} = $ENV{TEST_REAL_PATH};
+exec 'git', @ARGV or die "git: $!";
+GIT
+    chmod 0755, "$bin/git" or die $!;
+    $f->{env}{TEST_REAL_PATH} = $f->{env}{PATH};
+    $f->{env}{PATH} = "$bin:$f->{env}{PATH}";
+    $f->{env}{TEST_GIT_VERSION} = '2.34.0';
+    write_file("$f->{personal}/common/upper/keep", 'content');
+    is(get_plan($f)->{targets}[0]{target}, 'keep', 'a non-Git source can still plan with older Git');
+    command_ok($f, 'git', '-C', $f->{personal}, 'init', '--quiet');
+    rejected($f, qr/Git 2\.34\.1 or newer.*found 2\.34\.0/);
+    for my $version ('2.34.1', '2.34.10', '2.54.0 (Apple Git-157)') {
+        $f->{env}{TEST_GIT_VERSION} = $version;
+        is(get_plan($f)->{targets}[0]{target}, 'keep', "Git $version can plan");
+    }
+};
+
+sub replay_git_result {
+    my ($result, $root) = @_;
+    my @streams = map { encode('ISO-8859-1', $result->{$_}) } qw(stdout stderr);
+    s{\A/PROBE(?=/)}{$root} for @streams;
+    return ($result->{exit} == 0, @streams);
+}
+
+subtest 'recorded Git output reaches the worktree and ignore decisions' => sub {
+    my $fixture_dir = "$repo/tests/fixtures/git-ignore";
+    opendir my $dh, $fixture_dir or die "$fixture_dir: $!";
+    my @files = sort grep { /\.json\z/ } readdir $dh;
+    closedir $dh or die "$fixture_dir: $!";
+    for my $required (qw(2.34.1 2.47.3 2.53.0)) {
+        ok(grep($_ eq "$required.json", @files), "capture exists for Git $required");
+    }
+    my $root = fixture()->{root};
+    my %source_path = (worktree => 'repo', enclosing_worktree => 'repo/mixed',
+        non_git => 'plain', bare => 'bare');
+    make_path(map { "$root/$_" } values %source_path);
+    my %ignored = (
+        empty_inventory => {},
+        ignored_paths => { map { $_ => 1 } ("line\nbreak.pyc", qw(mixed/x.pyc nested/drop
+            only-artifacts only-artifacts/x.pyc tracked/deep wholly)) },
+    );
+    for my $file (@files) {
+        subtest $file => sub {
+            my $record = JSON::PP->new->decode(read_file("$fixture_dir/$file"));
+            my $cases = $record->{cases};
+            is_deeply([sort keys %$cases], [sort keys(%source_path), keys(%ignored),
+                qw(corrupt_index precompose_unicode unreadable_ignore version)],
+                'all capture cases are covered');
+            for my $name (sort keys %source_path) {
+                my $source = "$root/$source_path{$name}";
+                my @git = ('git', '-c', 'core.fsmonitor=false', '-C', $source);
+                no warnings 'redefine';
+                local *Envmaker::OverlayPlanner::capture = sub {
+                    if (@_ == 2 && $_[1] eq '--version') {
+                        return replay_git_result($cases->{version}, $root);
+                    }
+                    is_deeply(\@_, [@git, 'rev-parse', '--show-toplevel'], "$name detection query");
+                    return replay_git_result($cases->{$name}, $root);
+                };
+                is_deeply(Envmaker::OverlayPlanner::git_source($source),
+                    $name eq 'worktree' ? \@git : undef, "$name decision");
+            }
+            my $source = "$root/repo";
+            my @git = ('git', '-c', 'core.fsmonitor=false', '-C', $source);
+            my %accepted = (%ignored, precompose_unicode => { "cafe\xcc\x81.pyc" => 1 });
+            for my $name (sort keys(%accepted), qw(corrupt_index unreadable_ignore)) {
+                no warnings 'redefine';
+                local *Envmaker::OverlayPlanner::capture = sub {
+                    is_deeply(\@_, [@git, qw(ls-files -z --others --ignored --exclude-standard --directory)],
+                        "$name ignore query");
+                    return replay_git_result($cases->{$name}, $root);
+                };
+                my $paths = eval { Envmaker::OverlayPlanner::git_ignored_entries($source, \@git) };
+                my $failure = $@;
+                if (exists $accepted{$name}) {
+                    is($failure, '', "$name accepted without error");
+                    is_deeply($paths, $accepted{$name}, "$name exclusion paths");
+                } else {
+                    like($failure, qr/Cannot read source Git ignore rules/, "$name refuses planning");
+                }
+            }
+        };
+    }
 };
 
 subtest 'same-source and structural collisions include both owners' => sub {

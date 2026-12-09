@@ -4,8 +4,10 @@ package StowPrepareFault;
 #   DFT_PREPARE_FAULT       swap-before-recheck | directory-before-mkdir |
 #                           entry-link-fails | directory-before-restore |
 #                           file-after-mkdir | swap-before-open |
-#                           entry-changed | moved-before-return
-#   DFT_PREPARE_FAULT_NAME  file name of the folded link in its parent
+#                           entry-changed | moved-before-return |
+#                           backup-unavailable | backup-occupied |
+#                           backup-source-replaced
+#   DFT_PREPARE_FAULT_NAME  leaf name in its parent
 #   DFT_PREPARE_FAULT_SWAP  new link text for swap-before-recheck
 # The overrides are installed only when the running program is stow_prepare.pl
 # preparing a target, so Stow and every other Perl program started with the
@@ -13,7 +15,7 @@ package StowPrepareFault;
 # alone as well: it changes nothing, and it plans with Stow's own code, whose
 # readlink calls would otherwise consume the counted ones.
 #
-# The last four modes simulate another process changing the replacement after
+# These four modes simulate another process changing the replacement after
 # the original link was removed, one for each check in unfold that detects it:
 #   file-after-mkdir     the new directory becomes a regular file
 #   swap-before-open     the new directory is moved to NAME.moved and another
@@ -39,9 +41,33 @@ sub plant {
     close $fh or die "fault: cannot plant sentinel: $!\n";
 }
 
+sub plant_file {
+    my ($path) = @_;
+    open my $fh, '>', $path or die "fault: cannot plant $path: $!\n";
+    print {$fh} "human\n";
+    close $fh or die "fault: cannot close $path: $!\n";
+}
+
 if ($0 =~ m{(?:\A|/)stow_prepare\.pl\z} && !grep({ $_ eq '--check' } @ARGV)
     && length $mode && length $name) {
     no warnings 'once';
+    if ($mode =~ /\Abackup-/) {
+        *CORE::GLOBAL::link = sub ($$) {
+            my ($path, $backup) = @_;
+            return CORE::link($path, $backup) if $path ne $name || $count{backup}++;
+            plant_file($backup) if $mode eq 'backup-occupied';
+            if ($mode eq 'backup-unavailable') {
+                $! = Errno::EPERM();
+                return 0;
+            }
+            my $linked = CORE::link($path, $backup);
+            if ($linked && $mode eq 'backup-source-replaced') {
+                CORE::rename($path, "$path.moved") or die "fault: cannot move $path: $!\n";
+                plant_file($path);
+            }
+            return $linked;
+        };
+    }
     # The first readlink of the folded link classifies it; the second one is
     # the recheck right before the replacement.
     *CORE::GLOBAL::readlink = sub (_) {

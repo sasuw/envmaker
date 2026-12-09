@@ -282,11 +282,60 @@ test_mode_preservation_and_incremental_backups() {
     }
 }
 
+test_failed_rewrite_removes_temporary_files() {
+    local mode test_dir test_home target_file run_tmpdir shim_dir output result leftovers
+    local original='function keep_me { :; }'
+    local failed=0
+    local args
+
+    for mode in real dry-run; do
+        test_dir=$(new_test_environment "failure-$mode")
+        test_home="$test_dir/home"
+        target_file="$test_dir/target/script.sh"
+        run_tmpdir="$test_dir/run-tmp"
+        shim_dir="$test_dir/bin"
+        mkdir -p "$shim_dir" "${target_file%/*}" "$run_tmpdir"
+        printf '%s\n' "$original" > "$target_file"
+        printf 'keep\n' > "$run_tmpdir/sentinel.txt"
+
+        args=()
+        if [[ "$mode" == real ]]; then
+            printf '#!/usr/bin/env bash\necho "injected backup copy failure" >&2\nexit 23\n' > "$shim_dir/cp"
+            chmod +x "$shim_dir/cp"
+        else
+            printf '#!/usr/bin/env bash\necho "injected rewrite failure" >&2\nexit 23\n' > "$shim_dir/sed"
+            chmod +x "$shim_dir/sed"
+            args=(--dry-run)
+        fi
+
+        result=0
+        output="$(
+            HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" \
+                PATH="$shim_dir:$PATH" TMPDIR="$run_tmpdir" bash "$REMOVE_KEYWORD_SH" "${args[@]}" "$target_file" 2>&1
+        )" || result=$?
+        [[ "$result" == 23 ]] || { echo "ASSERTION FAILED: $mode returned $result (output: $output)"; exit 1; }
+        if [[ "$mode" == real ]]; then
+            assert_contains "$output" "injected backup copy failure" "backup copy diagnostic should survive cleanup"
+        else
+            assert_contains "$output" "injected rewrite failure" "rewrite diagnostic should survive cleanup"
+        fi
+        [[ "$(<"$target_file")" == "$original" && "$(<"$run_tmpdir/sentinel.txt")" == keep ]] ||
+            { echo "ASSERTION FAILED: $mode must keep the target and sentinel"; exit 1; }
+        leftovers=$(find "${target_file%/*}" "$run_tmpdir" -name '.rfk.*' -o -name 'envmaker-rfk.*')
+        if [[ -n "$leftovers" ]]; then
+            printf 'ASSERTION FAILED: %s left rewrite temporary files:\n%s\n' "$mode" "$leftovers"
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
 test_configured_directory_default
 test_explicit_single_file
 test_explicit_directory_tree
 test_transformation_variants_and_unchanged_content
 test_dry_run_does_not_modify_files_or_create_backups
 test_mode_preservation_and_incremental_backups
+test_failed_rewrite_removes_temporary_files
 
 echo "remove_function_keyword regression tests passed"

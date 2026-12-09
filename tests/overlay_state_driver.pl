@@ -91,6 +91,13 @@ my $runtime = load_stow("/opt/stow-$version/bin/stow", $version);
 my $inject = sub {
     my ($point, $state) = @_;
     return unless $failure;
+    if ($failure eq 'migration-replace-link' && $point eq 'build') {
+        my $path = "$home/.setting";
+        my $text = readlink $path;
+        defined $text && rename($path, "$path.saved") or die $!;
+        symlink($text, $path) or die $!;
+        return;
+    }
     if ($failure eq 'old-link-receipt' && $point eq 'after-stow') {
         # Recreate the incomplete journal bug after real Stow wrote its own links.
         # This intentionally uses the old shortest-path formula, independently

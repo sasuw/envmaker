@@ -275,7 +275,8 @@ case_test 'migrate-names migrates a legacy installation (default and custom XDG,
         ok(!-e $f->{old_config} && !-e dirname($f->{old_config}), "$variant: old config and empty dir removed");
         ok(!-e $f->{old_lock} && !-e $f->{old_owner} && !-e $f->{old_state}, "$variant: old lock/owner/state removed");
         ok(-f $f->{new_config}, "$variant: new config installed");
-        is(read_file($f->{new_config}), "dotfiles_dir=$f->{generic}\n", "$variant: config content preserved");
+        is(read_file($f->{new_config}), qq{dotfiles_dir=$f->{generic}\nenvmaker.checkout="$repo"\n},
+            "$variant: source preserved and checkout registered by the reapply");
         ok(-f $f->{new_lock} && -f $f->{new_owner}, "$variant: new lock and owner created");
         ok(-l "$f->{home}/.legacyrc" && read_file("$f->{home}/.legacyrc") eq "legacy-$variant\n",
             "$variant: legacy link intact after migration");
@@ -319,6 +320,9 @@ case_test 'migrate-names migrates an applied stack installation end-to-end' => s
         'all legacy paths removed');
     ok(-f $f->{new_config} && -d $f->{new_state} && -f $f->{new_lock} && -f $f->{new_owner},
         'all new envmaker paths created');
+    is(read_file($f->{new_config}),
+        qq{source.generic=$f->{generic}\nsource.personal=$f->{personal}\nenvmaker.checkout="$repo"\n},
+        'stack sources preserved and checkout registered by the reapply');
     like(readlink("$f->{home}/.setting"), qr{\.local/state/envmaker/stow/generation_},
         'migrated link points into envmaker state');
     like(readlink("$f->{home}/.local/bin/tool"), qr{\.local/state/envmaker/stow/generation_},
@@ -334,6 +338,49 @@ case_test 'migrate-names migrates an applied stack installation end-to-end' => s
     my ($restow_ok, $restow_out, $restow_err) = envmaker($f, 'execstow', 'restow');
     ok($restow_ok && JSON::PP->new->utf8->decode($restow_out)->{noop}, 'subsequent restow is a clean no-op')
         or diag($restow_err, $restow_out);
+};
+
+case_test 'migrate-names removes an identical duplicate behind a symlinked config directory' => sub {
+    my $f = fixture();
+    my $config_dir = dirname($f->{new_config});
+    my $redirect = "$f->{base}/redirect";
+    my $target = "$f->{home}/.setting";
+    my $config = qq{source.generic=$f->{generic}\nsource.personal=$f->{personal}\nenvmaker.checkout="$repo"\n};
+    write_file("$f->{generic}/common/pkg/.setting", "generic\n");
+    write_file("$f->{personal}/common/pkg/.setting", "personal\n");
+    write_file($f->{old_config}, $config);
+    write_file("$redirect/config", $config);
+    symlink $redirect, $config_dir or die "$config_dir: $!";
+    my @config_identity = (lstat "$redirect/config")[0, 1];
+    ok(apply_legacy_stack($f), 'legacy stack applied') or die $@;
+    my $old_link = readlink($target);
+
+    subtest 'preview' => sub {
+        my ($ok, $out, $err) = envmaker($f, '--dry-run', 'migrate-names');
+        ok($ok, 'preview succeeds') or diag($err, $out);
+        like($out, qr/Would remove duplicate legacy configuration/, 'preview selects duplicate removal');
+        like($out, qr/mode: stack/, 'preview plans stack reapply');
+        is(read_file($f->{old_config}), $config, 'legacy duplicate is intact');
+        is(readlink($target), $old_link, 'legacy stack link is intact');
+        ok(-d $f->{old_state} && -f $f->{old_lock} && -f $f->{old_owner}, 'legacy metadata is intact');
+        ok(!-e $f->{new_state} && !-e $f->{new_lock} && !-e $f->{new_owner}, 'new metadata is absent');
+        is(readlink($config_dir), $redirect, 'config directory symlink is intact');
+        is(read_file("$redirect/config"), $config, 'destination bytes are intact');
+    };
+
+    subtest 'apply' => sub {
+        my ($ok, $out, $err) = envmaker($f, '--yes', 'migrate-names');
+        ok($ok, 'apply succeeds') or diag($err, $out);
+        like($out, qr/Removed duplicate legacy configuration/, 'apply reports duplicate removal');
+        ok(!-e $f->{old_config} && !-e $f->{old_state} && !-e $f->{old_lock} && !-e $f->{old_owner},
+            'legacy duplicate and metadata removed');
+        ok(-d $f->{new_state} && -f $f->{new_lock} && -f $f->{new_owner}, 'new state, lock and owner created');
+        is(readlink($config_dir), $redirect, 'config directory symlink is intact');
+        is_deeply([(lstat "$redirect/config")[0, 1]], \@config_identity, 'destination file was not replaced');
+        is(read_file("$redirect/config"), $config, 'destination bytes are intact');
+        like(readlink($target), qr{\.local/state/envmaker/stow/generation_}, 'stack links reapplied under envmaker state');
+        is(read_file($target), "personal\n", 'reapplied stack preserves source precedence');
+    };
 };
 
 case_test 'migrate-names preflight refuses unsafe config destinations and unavailable Stow' => sub {
@@ -404,6 +451,29 @@ case_test 'migrate-names preflight refuses unsafe config destinations and unavai
         is($errors[1], $errors[0], "$kind: same refusal diagnostic");
         ok(!-e "$redirect/config" && !-l "$redirect/config", "$kind: nothing written through the config directory symlink");
         ok(!-e $f->{new_config} && !-l $f->{new_config}, "$kind: no new config written");
+    }
+};
+
+case_test 'migrate-names refuses config paths that name the same directory entry' => sub {
+    my $f = fixture();
+    my $config_dir = dirname($f->{new_config});
+    my $old_dir = dirname($f->{old_config});
+    my $target = "$f->{home}/.setting";
+    my $config = "source.generic=$f->{generic}\nsource.personal=$f->{personal}\n";
+    write_file("$f->{generic}/common/pkg/.setting", "generic\n");
+    write_file($f->{old_config}, $config);
+    symlink $old_dir, $config_dir or die "$config_dir: $!";
+    ok(apply_legacy_stack($f), 'legacy stack applied') or die $@;
+    my $old_link = readlink($target);
+
+    for my $flag ('--dry-run', '--yes') {
+        my ($ok, $out, $err) = envmaker($f, $flag, 'migrate-names');
+        ok(!$ok, "$flag refuses aliased config paths") or diag($out);
+        like($err, qr/name the same directory entry/, "$flag explains the refusal");
+        is(read_file($f->{old_config}), $config, "$flag preserves the shared config");
+        is(readlink($config_dir), $old_dir, "$flag preserves the directory symlink");
+        is(readlink($target), $old_link, "$flag preserves the legacy stack link");
+        ok(-d $f->{old_state} && -f $f->{old_lock} && -f $f->{old_owner}, "$flag preserves legacy metadata");
     }
 };
 

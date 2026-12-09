@@ -165,8 +165,14 @@ after the check is removed. When the rollback removes the new directory, it
 removes any empty directory at that path. Right before envmaker removes the
 folded link, it checks it again; a file or link put there after that check
 is removed instead, and a directory put there makes the removal fail and
-stops preparation. Moving a conflicting file aside as a `.orig` backup has
-the same limit.
+stops preparation. A backup rechecks the source inode before removing the
+conflicting name. A replacement put there after that check can still be removed.
+
+Stack migration rechecks the inspected link before unlinking it. Recovery
+journals identify legacy links by their recorded text and identify
+folded-directory cleanup candidates by the saved plan. A same-text replacement
+link or an empty replacement directory can be mistaken for an entry from the
+migration. See the [pathname removal ledger](docs/removal_ledger.md).
 
 To avoid typing `--dotfiles-dir` each time, create
 `${XDG_CONFIG_HOME:-$HOME/.config}/envmaker/config` with:
@@ -179,11 +185,17 @@ dotfiles_dir="~/dotfiles"
 owns the home target, the guard refuses legacy writes, including `execstow`
 and `del`.
 
-If a regular file is in the way of a link, envmaker moves it aside before
-linking: first to `FILE.orig`, then `FILE.orig.1`, `FILE.orig.2` and so on.
-Check those backups before you delete them. A symlink in the way is not moved,
-and nothing below such a symlink is moved or created; Stow then reports a
-conflict.
+If a regular file is in the way of a link, envmaker creates a hard link to it
+at `FILE.orig` or the next free numbered name (`FILE.orig.1`, `FILE.orig.2`,
+and so on). It checks both names against the original inode before removing
+the conflicting name. If the hard link cannot be made, including when another
+program takes the planned backup name, envmaker keeps the source and any
+existing backup and stops before Stow runs for that part. Move the conflict
+aside and retry. A dry-run reports planned backup names without testing
+whether the filesystem can create the links.
+
+Check those backups before deleting them. A symlink in the way is left in
+place, along with anything below it. Stow then reports a conflict.
 
 To remove the links again, preview with `--yes --dry-run execstow delete`, then
 run `--yes execstow delete`. It unlinks only the packages that are selected
@@ -398,19 +410,24 @@ bash "$envmaker" --yes migrate-names
 Both modes check for unfinished legacy operations, conflicting paths or
 configurations, and a usable Stow executable and Perl interpreter. For an
 active stack, they also check the installed Stow module and version and the
-legacy link inventory. For a config move, both modes refuse symlinks and
-other non-directory entries at the `envmaker` config directory path. The
-destination directory or nearest existing parent must be writable and searchable.
+legacy link inventory. If the new config is a byte-identical regular file,
+migration removes the legacy duplicate even when the `envmaker` config directory
+is a symlink. Both modes refuse a symlink at the config file itself or two
+paths that name the same config directory entry. For a config
+move, both modes refuse symlinks (including dangling symlinks) and other
+non-directory entries at the `envmaker` config directory path. The destination
+directory or nearest existing parent must be writable and searchable.
 
 Resolve an unfinished operation with `recover inspect` and `recover resume`
 or `recover restore`. Apply holds the old lock exclusively while it checks
-the installation, removes the old stack links, moves the configuration, and
-removes the old state, owner record, and lock. It then reapplies under the
-`envmaker` names. An interrupted name migration is safe to rerun.
+the installation, removes the old stack links, moves the configuration or
+removes the legacy duplicate, and removes the old state, owner record, and
+lock. It then reapplies under the `envmaker` names. An interrupted name
+migration is safe to rerun.
 
 Preview checks the current installation without simulating the Stow teardown
-or planning the final reapply. Apply rechecks the config destination before
-writing. Changes after preview, filesystem errors during the migration, and
+or planning the final reapply. For a config move, apply rechecks the destination
+before writing. Changes after preview, filesystem errors during the migration, and
 conflicts during reapply can still stop the run.
 
 If that final reapply fails, the name migration itself has already finished
