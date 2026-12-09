@@ -7,9 +7,11 @@ package StowPrepareFault;
 #                           entry-changed | moved-before-return
 #   DFT_PREPARE_FAULT_NAME  file name of the folded link in its parent
 #   DFT_PREPARE_FAULT_SWAP  new link text for swap-before-recheck
-# The overrides are installed only when the running program is stow_prepare.pl,
-# so Stow and every other Perl program started with the same environment are
-# unaffected.
+# The overrides are installed only when the running program is stow_prepare.pl
+# preparing a target, so Stow and every other Perl program started with the
+# same environment are unaffected. The --check preflight of execstow is left
+# alone as well: it changes nothing, and it plans with Stow's own code, whose
+# readlink calls would otherwise consume the counted ones.
 #
 # The last four modes simulate another process changing the replacement after
 # the original link was removed, one for each check in unfold that detects it:
@@ -37,7 +39,8 @@ sub plant {
     close $fh or die "fault: cannot plant sentinel: $!\n";
 }
 
-if ($0 =~ m{(?:\A|/)stow_prepare\.pl\z} && length $mode && length $name) {
+if ($0 =~ m{(?:\A|/)stow_prepare\.pl\z} && !grep({ $_ eq '--check' } @ARGV)
+    && length $mode && length $name) {
     no warnings 'once';
     # The first readlink of the folded link classifies it; the second one is
     # the recheck right before the replacement.

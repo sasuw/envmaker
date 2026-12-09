@@ -128,8 +128,18 @@ directory ancestors are checked by inode and device. On Linux, where a device
 has an unambiguous filesystem UUID in `/dev/disk/by-uuid`, envmaker also records
 the UUID and the boot ID. A device number may change across boots when the UUID
 and inode still match. Receipts without a UUID for a directory retain the
-device/inode check. Symlinked ancestors and replacement files, links, and
-directories cause a conflict.
+device/inode check.
+
+One run reports all replacement and blocked-ancestor conflicts. It prints one
+`envmaker: Target conflict; preserving replacement: PATH` line per replaced
+target and one `envmaker: Target ancestor is not a real directory: PATH` line
+per blocked ancestor. Targets below a blocked ancestor or a replaced target are
+not reported separately. Apply, preview, deletion and its preview, the utility
+writer guard and recovery all share this check. A reserved lock/ownership
+name, a source/control overlap, a replaced managed ancestor, a changed receipt
+and any inspection error still stop the check at once; an ancestor that
+cannot be inspected fails with `envmaker: Cannot inspect target ancestor PATH:
+ERROR`.
 
 Home link text follows Stow's target-root-relative construction, rather than
 the shortest relative path. With default state, a link under `.local/bin`

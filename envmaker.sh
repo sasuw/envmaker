@@ -17,6 +17,68 @@ if (( ${BASH_VERSION%%.*} <= 3 )) || [[ ${BASH_VERSION%.*} = 4.0 ]]; then
 fi
 trap 'handle_error $LINENO ${BASH_LINENO[@]}' ERR
 
+ENVMAKER_TEMP_FILES=()
+
+cleanup_temp_files() {
+    local tmp_file
+
+    trap - ERR EXIT HUP INT TERM
+    if ((${#ENVMAKER_TEMP_FILES[@]} > 0)); then
+        for tmp_file in "${ENVMAKER_TEMP_FILES[@]}"; do
+            if [[ -n "$tmp_file" ]]; then
+                rm -f -- "$tmp_file" || true
+            fi
+        done
+    fi
+    ENVMAKER_TEMP_FILES=()
+    return 0
+}
+
+handle_termination_signal() {
+    local sig_rc=$1
+
+    trap - ERR
+    exit "$sig_rc"
+}
+
+trap cleanup_temp_files EXIT
+trap 'handle_termination_signal 129' HUP
+trap 'handle_termination_signal 130' INT
+trap 'handle_termination_signal 143' TERM
+
+create_temp_file() {
+    local result_var="$1"
+    local tmp_file
+    local rc=0
+
+    tmp_file=$(mktemp) || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        return "$rc"
+    fi
+    ENVMAKER_TEMP_FILES+=("$tmp_file")
+    printf -v "$result_var" '%s' "$tmp_file"
+}
+
+release_temp_file() {
+    local target="$1"
+    local remaining=()
+    local tmp_file
+
+    [[ -n "$target" ]] || return 0
+    rm -f -- "$target" || true
+    if ((${#ENVMAKER_TEMP_FILES[@]} > 0)); then
+        for tmp_file in "${ENVMAKER_TEMP_FILES[@]}"; do
+            if [[ "$tmp_file" != "$target" ]]; then
+                remaining+=("$tmp_file")
+            fi
+        done
+    fi
+    ENVMAKER_TEMP_FILES=()
+    if ((${#remaining[@]} > 0)); then
+        ENVMAKER_TEMP_FILES=("${remaining[@]}")
+    fi
+}
+
 usage() {
     cat <<'EOF'
 Usage: ./envmaker.sh [--debug|-d] [--verbose|-v] [--dry-run|-n] [--yes|-y|--batch|-b] [--dotfiles-dir PATH | --source ID=PATH ...] <function> [args...]
@@ -303,15 +365,15 @@ BACKUP_CONFLICTS_FOUND=0
 prepare_stow_targets() {
 	local stow_dir="$1"
 	local create_dirs="$2"
-	local report
+	local report=""
 	local line
 
 	shift 2
 	FOLDED_LINKS_FOUND=0
 	BACKUP_CONFLICTS_FOUND=0
-	report=$(mktemp) || return 1
+	create_temp_file report || return $?
 	if ! dft_prepare_legacy_stow "$dotfile_dir" "$stow_dir" "$HOME" "$DRY_RUN" "$create_dirs" 1 "$report" "$@"; then
-		rm -f "$report"
+		release_temp_file "$report"
 		return 1
 	fi
 	while IFS= read -r line; do
@@ -320,7 +382,59 @@ prepare_stow_targets() {
 			backups=*) BACKUP_CONFLICTS_FOUND=${line#backups=} ;;
 		esac
 	done < "$report"
-	rm -f "$report"
+	release_temp_file "$report"
+}
+
+# Sets part_packages to the package directories of the current directory (a
+# selected part, already entered), in the order find lists them: the packages
+# of that part's Stow call. Fails when the listing fails.
+part_packages=()
+list_part_packages() {
+	local listing=""
+	local package_dir
+	local status=0
+
+	part_packages=()
+	create_temp_file listing || return $?
+	find . -mindepth 1 -maxdepth 1 -type d -print0 > "$listing" || status=$?
+	if [[ $status -ne 0 ]]; then
+		release_temp_file "$listing"
+		return "$status"
+	fi
+	while IFS= read -r -d '' package_dir; do
+		part_packages+=("${package_dir##*/}")
+	done < "$listing"
+	release_temp_file "$listing"
+}
+
+# Conflict check of one stow or restow call, run in the
+# entered part directory right before that part changes anything:
+# dft_check_legacy_stow (bin/stow_prepare.pl --check) previews the part's
+# preparation and plans its Stow call with Stow's own planner and the options
+# the real call reads. It prints every conflict of the part and sets
+# PART_CONFLICTS_FOUND. Returns non-zero when a target path could not be
+# inspected. It changes nothing.
+PART_CONFLICTS_FOUND=0
+check_part_conflicts() {
+	local stowcmd="$1"
+	local stow_dir
+	local report=""
+	local line
+
+	shift
+	PART_CONFLICTS_FOUND=0
+	stow_dir=$(pwd -P) || return 1
+	create_temp_file report || return $?
+	if ! dft_check_legacy_stow "$dotfile_dir" "$stow_dir" "$HOME" "$stowcmd" 1 "$report" "$@"; then
+		release_temp_file "$report"
+		return 1
+	fi
+	while IFS= read -r line; do
+		case "$line" in
+			conflicts=*) PART_CONFLICTS_FOUND=${line#conflicts=} ;;
+		esac
+	done < "$report"
+	release_temp_file "$report"
 }
 
 # True when the target path currently resolves (through symlinks, including
@@ -565,7 +679,7 @@ migrate_names() {
     local has_old=0 path
     local reapply_mode="none" config_error=""
     local parse_rc=0 parse_err=""
-    local report_file line reapply=0 migrated=0
+    local report_file="" line reapply=0 migrated=0
     local stow_exec="/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow"
     local rc=0
     local reapply_args=() source_arg
@@ -615,7 +729,7 @@ migrate_names() {
             config_to_check="$new_config"
         fi
         if [[ -n "$config_to_check" ]]; then
-            parse_err=$(mktemp) || return 1
+            create_temp_file parse_err || return $?
             parse_rc=0
             dft_load_registry_from_file "$config_to_check" "" 2>"$parse_err" || parse_rc=$?
             if [[ $parse_rc -eq 0 ]]; then
@@ -631,7 +745,7 @@ migrate_names() {
                 config_error=${config_error#envmaker: }
                 [[ -n "$config_error" ]] || config_error="Configuration file has no valid dotfiles_dir or source.* entries: $config_to_check"
             fi
-            rm -f "$parse_err"
+            release_temp_file "$parse_err"
         fi
     fi
 
@@ -639,17 +753,12 @@ migrate_names() {
         confirm_continue
     fi
 
-    report_file=$(mktemp) || return 1
+    create_temp_file report_file || return $?
     rc=0
-    if [[ $DRY_RUN -eq 1 ]]; then
-        perl "${script_dir}/bin/migrate_names.pl" "$stow_exec" "${STOW_VERSION:-2.4.1}" \
-            --preview 1 --reapply-mode "$reapply_mode" --config-error "$config_error" --report "$report_file" || rc=$?
-    else
-        dft_stow_run "$stow_exec" migrate_names.pl \
-            --preview 0 --reapply-mode "$reapply_mode" --config-error "$config_error" --report "$report_file" || rc=$?
-    fi
+    dft_stow_run "$stow_exec" migrate_names.pl \
+        --preview "$DRY_RUN" --reapply-mode "$reapply_mode" --config-error "$config_error" --report "$report_file" || rc=$?
     if [[ $rc -ne 0 ]]; then
-        rm -f "$report_file"
+        release_temp_file "$report_file"
         return "$rc"
     fi
 
@@ -659,7 +768,7 @@ migrate_names() {
             reapply=*) reapply=${line#reapply=} ;;
         esac
     done < "$report_file"
-    rm -f "$report_file"
+    release_temp_file "$report_file"
 
     if [[ $DRY_RUN -eq 0 && $migrated -eq 1 && $reapply -eq 1 ]]; then
         if [[ $DEBUG_MODE -eq 1 ]]; then reapply_args+=(--debug); fi
@@ -781,11 +890,10 @@ if [[ -n "${TERM:-}" ]] && command -v tput >/dev/null 2>&1; then
 fi
 
 # Temporary record file of one legacy ls or del run, removed on every exit path
-# (including a declined confirmation, which exits).
+# (including a declined confirmation, which exits) by cleanup_temp_files.
 stowed_link_records=""
 scan_stowed_links() {
-	stowed_link_records=$(mktemp) || exit 1
-	trap 'rm -f -- "$stowed_link_records"' EXIT
+	create_temp_file stowed_link_records || exit $?
 	# exit, not return: a failed scan reports its own error, not the ERR trace.
 	list_stowed_links > "$stowed_link_records" || exit $?
 }
@@ -831,9 +939,8 @@ function listdirs(){
 function execstow(){
 	local stowcmd=$1 #stow, delete or restow
 	local dry_run_info_string="(but we are in dry-run mode)"
-	local dirs_to_process_file
+	local dirs_to_process_file=""
 	local dir
-	local package_dir
 	local package_name
 	local packages
 	local stow_args
@@ -854,8 +961,16 @@ function execstow(){
 	local summary_verb
 	local summary_dir_word
 	local changed_note
-	local before_link_states_file
-	local after_link_states_file
+	local before_link_states_file=""
+	local after_link_states_file=""
+	local stow_status
+	local conflict_count=0
+	local conflict_part_count=0
+	local failed_part_count=0
+	local problem_part_count=0
+	local applied_part_count=0
+	local problems
+	local changed_after
 
 	if [ -z "$stowcmd" ]; then
 		echo "You need to specify the stow command: e.g. stow, delete or restow"
@@ -872,7 +987,7 @@ function execstow(){
 
 	# Step 2: Loop through the array of directories
     debugEcho "Directories to process:"
-    dirs_to_process_file="$(mktemp)"
+    create_temp_file dirs_to_process_file
 
 	for dir in "${directories[@]}"; do
 	    if [ -d "$dir" ]; then
@@ -888,6 +1003,8 @@ function execstow(){
 		awk 'BEGIN { FS="/" } { print $(NF-1),$NF }' "${dirs_to_process_file}" | awk '{ if (!seen[$1]++) order[++n]=$1; items[$1]=(items[$1]?items[$1]", ":"")$2 } END{ for(i=1;i<=n;i++) print order[i]": "items[order[i]] }'
 		echo ""
 	fi
+	release_temp_file "$dirs_to_process_file"
+	dirs_to_process_file=""
 	# restow only ever adjusts already-backed-up conflicts and re-links
 	# existing packages, so confirming it interactively on every run is
 	# just noise -- unlike stow/delete, which need explicit consent since
@@ -898,11 +1015,11 @@ function execstow(){
 	fi
 	for dir in "${directories[@]}"; do
 	    cd "$dir"
-			packages=()
-			while IFS= read -r -d '' package_dir; do
-				package_name=$(basename "$package_dir")
-				packages+=("$package_name")
-			done < <(find "." -mindepth 1 -maxdepth 1 -type d -print0)
+		if ! list_part_packages; then
+			echo "Stopped before Stow in ${dir}: its packages could not be listed." >&2
+			exit 1
+		fi
+		packages=("${part_packages[@]+"${part_packages[@]}"}")
 
 			if [[ ${#packages[@]} -eq 0 ]]; then
 			echo "Nothing to stow found here at $dir"
@@ -920,6 +1037,21 @@ function execstow(){
 		done
 
 		if [[ $stowcmd == "stow" || $stowcmd == "restow" ]]; then
+			# Every part is checked right before it changes anything, with
+			# the options its own Stow call reads, so one run reports the
+			# conflicts of all parts. From the first part with a problem
+			# on, parts are only checked: nothing more is changed.
+			if ! check_part_conflicts "$stowcmd" "${packages[@]}"; then
+				echo "Stopped before Stow in ${dir}: a target path could not be inspected or prepared." >&2
+				exit 1
+			fi
+			if [[ $PART_CONFLICTS_FOUND -gt 0 ]]; then
+				conflict_count=$((conflict_count + PART_CONFLICTS_FOUND))
+				conflict_part_count=$((conflict_part_count + 1))
+				problem_part_count=$((problem_part_count + 1))
+				continue
+			fi
+			[[ $problem_part_count -eq 0 ]] || continue
 			create_dirs=0
 			if [[ $stowcmd == "stow" ]]; then
 				create_dirs=1
@@ -934,6 +1066,7 @@ function execstow(){
 				skip_stow_execution=0
 			fi
 		else
+			[[ $problem_part_count -eq 0 ]] || continue
 			skip_stow_execution=0
 		fi
 
@@ -977,24 +1110,70 @@ function execstow(){
 			echo "${stow_verb} ${bold}${dirtostow}${boldend} in ${bold}${cwd}${boldend} with command ${bold}${stow_command_display}${boldend}"
 		fi
 		if [[ $DRY_RUN -eq 1 && $skip_stow_execution -eq 1 ]]; then
-			echo "Skipping Stow simulation because dry-run keeps conflicting files and folded directory symlinks in place; a real run resolves them first."
+			echo "Skipping Stow simulation because dry-run keeps conflicting files and folded directory symlinks in place; a real run resolves them first. The conflict check already covered this part."
 		else
 			# Real-change reporting: diff link state before and
 			# after Stow. Skipped in dry-run (nothing changes on disk) and in
 			# debug mode (Stow's own --verbose=1 trace already shows it).
 			if [[ $DRY_RUN -eq 0 && $DEBUG_MODE -eq 0 ]]; then
-				before_link_states_file="$(mktemp)"
+				before_link_states_file=""
+				after_link_states_file=""
+				create_temp_file before_link_states_file
 				snapshot_link_states "$before_link_states_file" "${packages[@]}"
 			fi
-			"$stow_exec" "${stow_args[@]}"
+			stow_status=0
+			"$stow_exec" "${stow_args[@]}" || stow_status=$?
 			if [[ $DRY_RUN -eq 0 && $DEBUG_MODE -eq 0 ]]; then
-				after_link_states_file="$(mktemp)"
+				create_temp_file after_link_states_file
 				snapshot_link_states "$after_link_states_file" "${packages[@]}"
 				report_link_changes "$before_link_states_file" "$after_link_states_file" "$stowcmd"
-				rm -f "$before_link_states_file" "$after_link_states_file"
+				release_temp_file "$before_link_states_file"
+				release_temp_file "$after_link_states_file"
+				before_link_states_file=""
+				after_link_states_file=""
+			fi
+			if [[ $stow_status -ne 0 ]]; then
+				if [[ $DRY_RUN -eq 1 ]]; then
+					echo "Stow's simulation failed in ${dir} (exit ${stow_status})." >&2
+				elif [[ "$stowcmd" == "delete" ]]; then
+					echo "Stow failed in ${dir} (exit ${stow_status})." >&2
+				else
+					echo "Stow failed in ${dir} (exit ${stow_status}) after its conflict check passed; that part may be partly changed: its backups, unfolds and some links can already be in place." >&2
+				fi
+				if [[ "$stowcmd" == "delete" ]]; then
+					exit "$stow_status"
+				fi
+				failed_part_count=$((failed_part_count + 1))
+				problem_part_count=$((problem_part_count + 1))
+				continue
 			fi
 		fi
+		applied_part_count=$((applied_part_count + 1))
 	done
+
+	# Conflicts found by a check changed nothing in their part; a failed
+	# real Stow call may have changed its part.
+	if [[ $problem_part_count -gt 0 ]]; then
+		problems=""
+		if [[ $conflict_part_count -gt 0 ]]; then
+			problems="${conflict_count} conflict(s) in ${conflict_part_count} part(s)"
+		fi
+		if [[ $failed_part_count -gt 0 ]]; then
+			[[ -z "$problems" ]] || problems="${problems} and "
+			if [[ $DRY_RUN -eq 1 ]]; then
+				problems="${problems}a failed Stow simulation in ${failed_part_count} part(s)"
+			else
+				problems="${problems}a failed Stow call in ${failed_part_count} part(s), which may be partly changed"
+			fi
+		fi
+		if [[ $DRY_RUN -eq 1 ]]; then
+			changed_after="nothing was changed"
+		else
+			changed_after="${applied_part_count} part(s) were completed before the first problem, and the parts after it were only checked"
+		fi
+		echo "execstow stopped: ${problems}, listed above; ${changed_after}. Resolve all of them, then run execstow ${stowcmd} again." >&2
+		exit 1
+	fi
 
 	summary_verb="Processed"
 	if [[ $DRY_RUN -eq 1 ]]; then
@@ -1007,8 +1186,6 @@ function execstow(){
 		changed_note=" (${changed_file_count} changed)"
 	fi
 	echo "${summary_verb} ${processed_file_count} file(s) in ${processed_package_count} package(s) across ${processed_dir_count} ${summary_dir_word}${changed_note}."
-
-	rm -f "${dirs_to_process_file}"
 
 	run_post_stow_hooks "$stowcmd"
 }

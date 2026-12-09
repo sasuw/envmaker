@@ -54,6 +54,29 @@ write_dotfiles_config() {
     printf 'dotfiles_dir=%s\n' "$dotfiles_dir" > "${test_home}/.config/envmaker/config"
 }
 
+assert_tmpdir_only_sentinel() {
+    local run_tmpdir="$1"
+    local sentinel_name="$2"
+    local context="$3"
+    local entry
+    local found_sentinel=0
+    local unexpected=()
+
+    while IFS= read -r -d '' entry; do
+        entry="${entry##*/}"
+        if [[ "$entry" == "$sentinel_name" ]]; then
+            found_sentinel=1
+        else
+            unexpected+=("$entry")
+        fi
+    done < <(find "$run_tmpdir" -mindepth 1 -maxdepth 1 -print0)
+
+    [[ $found_sentinel -eq 1 ]] || fail "${context}: unrelated sentinel ${sentinel_name} must remain in TMPDIR"
+    if ((${#unexpected[@]} > 0)); then
+        fail "${context}: unexpected temporary entries left in TMPDIR: ${unexpected[*]}"
+    fi
+}
+
 test_debug_does_not_imply_dry_run() {
     local tmpdir
     local test_home
@@ -348,26 +371,40 @@ test_non_interactive_without_yes_aborts_with_error() {
     local tmpdir
     local test_home
     local dotfiles_dir
-    local output
+    local run_tmpdir
+    local sentinel_content
+    local status
+    local stdout_file
+    local stderr_file
+    local stdout
+    local stderr
 
     tmpdir="$(mktemp -d "$TMPDIR/case.XXXXXX")"
 
     test_home="${tmpdir}/home"
     dotfiles_dir="${tmpdir}/dotfiles"
-    mkdir -p "${dotfiles_dir}/parts/ostype/linux/pkg1" "${dotfiles_dir}/common/basepkg"
+    run_tmpdir="${tmpdir}/run-tmp"
+    stdout_file="${tmpdir}/stdout"
+    stderr_file="${tmpdir}/stderr"
+    mkdir -p "${dotfiles_dir}/parts/ostype/linux/pkg1" "${dotfiles_dir}/common/basepkg" "$run_tmpdir"
+    printf 'keep\n' > "${run_tmpdir}/sentinel.txt"
     write_dotfiles_config "$test_home" "$dotfiles_dir"
 
-    if output="$(
-        HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" TERM=dumb bash "$ENVMAKER_SH" --dry-run execstow stow </dev/null 2>&1
-    )"; then
-        echo "ASSERTION FAILED: non-interactive execstow without --yes should fail"
-        exit 1
-    fi
+    status=0
+    TMPDIR="$run_tmpdir" HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" TERM=dumb bash "$ENVMAKER_SH" --dry-run execstow stow </dev/null >"$stdout_file" 2>"$stderr_file" || status=$?
 
+    stdout="$(<"$stdout_file")"
+    stderr="$(<"$stderr_file")"
+    [[ $status -eq 1 ]] || fail "non-interactive execstow without --yes should exit 1 (got $status)"
     assert_contains \
-        "$output" \
+        "$stderr" \
         "envmaker.sh: confirmation required but stdin is not a TTY; pass --yes to continue" \
         "non-interactive confirmation without --yes should output actionable stderr message"
+    assert_not_contains "$stdout" "Failed at" "non-interactive refusal without --yes must not emit ERR trap output on stdout"
+    assert_not_contains "$stdout" "Trace:" "non-interactive refusal without --yes must not emit ERR trap trace on stdout"
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "non-interactive refusal without --yes"
+    sentinel_content="$(<"${run_tmpdir}/sentinel.txt")"
+    [[ "$sentinel_content" == "keep" ]] || fail "unrelated sentinel content must stay unchanged"
 }
 
 test_non_interactive_with_yes_and_batch_flags() {
@@ -714,13 +751,17 @@ test_del_non_interactive_without_and_with_yes() {
     local test_home
     local dotfiles_dir
     local target_link
+    local run_tmpdir
+    local status
     local output
 
     tmpdir="$(mktemp -d "$TMPDIR/case.XXXXXX")"
 
     test_home="${tmpdir}/home"
     dotfiles_dir="${tmpdir}/dotfiles"
-    mkdir -p "${dotfiles_dir}/parts" "${dotfiles_dir}/common" "$test_home"
+    run_tmpdir="${tmpdir}/run-tmp"
+    mkdir -p "${dotfiles_dir}/parts" "${dotfiles_dir}/common" "$test_home" "$run_tmpdir"
+    printf 'keep\n' > "${run_tmpdir}/sentinel.txt"
     write_dotfiles_config "$test_home" "$dotfiles_dir"
 
     # Create a managed symlink pointing into dotfiles_dir
@@ -728,12 +769,11 @@ test_del_non_interactive_without_and_with_yes() {
     ln -s "${dotfiles_dir}/common/.testrc" "$target_link"
 
     # Without --yes, del must fail on non-TTY
-    if output="$(
-        HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" TERM=dumb bash "$ENVMAKER_SH" del </dev/null 2>&1
-    )"; then
-        echo "ASSERTION FAILED: non-interactive del without --yes should fail"
-        exit 1
-    fi
+    status=0
+    output="$(
+        TMPDIR="$run_tmpdir" HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" TERM=dumb bash "$ENVMAKER_SH" del </dev/null 2>&1
+    )" || status=$?
+    [[ $status -eq 1 ]] || fail "non-interactive del without --yes should exit 1 (got $status)"
     assert_contains \
         "$output" \
         "envmaker.sh: confirmation required but stdin is not a TTY; pass --yes to continue" \
@@ -742,16 +782,18 @@ test_del_non_interactive_without_and_with_yes() {
         echo "ASSERTION FAILED: failed del must not delete symlinks"
         exit 1
     }
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "non-interactive del refusal without --yes"
 
     # With --yes, del must proceed and remove the symlink
     output="$(
-        HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" TERM=dumb bash "$ENVMAKER_SH" --yes del </dev/null
+        TMPDIR="$run_tmpdir" HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" TERM=dumb bash "$ENVMAKER_SH" --yes del </dev/null
     )"
     assert_contains "$output" "Links to remove:" "del should list links to remove"
     [[ ! -e "$target_link" && ! -L "$target_link" ]] || {
         echo "ASSERTION FAILED: successful del should remove the symlink"
         exit 1
     }
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "successful del"
 }
 
 # Runs a command with HOME and every XDG directory inside the given test home.
@@ -956,6 +998,8 @@ test_restow_stops_before_stow_on_inspection_failure() {
     local dotfiles_dir
     local owner_dir
     local other_file
+    local run_tmpdir
+    local sentinel_content
     local output
     local status
     local stow_bin
@@ -963,10 +1007,12 @@ test_restow_stops_before_stow_on_inspection_failure() {
     tmpdir="$(mktemp -d "$TMPDIR/case.XXXXXX")"
     test_home="${tmpdir}/home"
     dotfiles_dir="${tmpdir}/dotfiles"
+    run_tmpdir="${tmpdir}/run-tmp"
     owner_dir="${dotfiles_dir}/common/ownerpkg/.config/environment.d"
     other_file="${dotfiles_dir}/parts/role/otherpkg/.config/environment.d/89-other.conf"
     stow_bin="/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow"
-    mkdir -p "$owner_dir" "$(dirname "$other_file")" "${dotfiles_dir}/rules" "${test_home}/.config"
+    mkdir -p "$owner_dir" "$(dirname "$other_file")" "${dotfiles_dir}/rules" "${test_home}/.config" "$run_tmpdir"
+    printf 'keep\n' > "${run_tmpdir}/sentinel.txt"
     printf 'owner\n' > "${owner_dir}/90-owner.conf"
     printf 'other\n' > "$other_file"
     printf '#!/usr/bin/env bash\nexit 0\n' > "${dotfiles_dir}/rules/role"
@@ -977,14 +1023,962 @@ test_restow_stops_before_stow_on_inspection_failure() {
 
     chmod 000 "$owner_dir"
     status=0
-    output="$(with_test_home "$test_home" bash "$ENVMAKER_SH" --yes execstow restow </dev/null 2>&1)" || status=$?
+    output="$(with_test_home "$test_home" env TMPDIR="$run_tmpdir" bash "$ENVMAKER_SH" --yes execstow restow </dev/null 2>&1)" || status=$?
     chmod 755 "$owner_dir"
 
-    [[ $status -ne 0 ]] || fail "restow must fail when a folded link cannot be inspected"
+    [[ $status -eq 1 ]] || fail "restow must exit 1 when a folded link cannot be inspected (got $status)"
     assert_contains "$output" "Stopped before Stow" "restow must stop before Stow"
     [[ -L "${test_home}/.config/environment.d" ]] || fail "the folded link must stay in place"
     [[ ! -e "${owner_dir}/89-other.conf" && ! -L "${owner_dir}/89-other.conf" ]] \
         || fail "Stow must not link into the owner's source directory"
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "restow inspection failure"
+    sentinel_content="$(<"${run_tmpdir}/sentinel.txt")"
+    [[ "$sentinel_content" == "keep" ]] || fail "unrelated sentinel content must stay unchanged"
+}
+
+test_restow_cleans_up_temp_files_when_stow_fails() {
+    local tmpdir
+    local test_home
+    local real_fail_home
+    local real_fail_dotfiles
+    local clean_home
+    local dotfiles_dir
+    local run_tmpdir
+    local negative_tmpdir
+    local sentinel_content
+    local output
+    local neg_output
+    local status
+    local neg_status
+
+    tmpdir="$(mktemp -d "$TMPDIR/case.XXXXXX")"
+    test_home="${tmpdir}/home"
+    clean_home="${tmpdir}/clean-home"
+    dotfiles_dir="${tmpdir}/dotfiles"
+    run_tmpdir="${tmpdir}/run-tmp"
+    negative_tmpdir="${tmpdir}/negative-tmp"
+    mkdir -p "${dotfiles_dir}/parts" "${dotfiles_dir}/common/basepkg" "$test_home" "$clean_home" "$run_tmpdir" "$negative_tmpdir"
+    printf 'managed\n' > "${dotfiles_dir}/common/basepkg/.testrc"
+    printf 'external\n' > "${tmpdir}/external_target"
+    ln -s "${tmpdir}/external_target" "${test_home}/.testrc"
+    printf 'keep\n' > "${run_tmpdir}/sentinel.txt"
+    write_dotfiles_config "$test_home" "$dotfiles_dir"
+    write_dotfiles_config "$clean_home" "$dotfiles_dir"
+
+    status=0
+    output="$(
+        with_test_home "$test_home" env TMPDIR="$run_tmpdir" bash "$ENVMAKER_SH" --yes execstow restow </dev/null 2>&1
+    )" || status=$?
+
+    [[ $status -ne 0 ]] || fail "real restow must fail when Stow encounters a conflicting external symlink"
+    assert_contains "$output" "existing target is not owned by stow" "Stow conflict diagnostic must be preserved"
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "failing real Stow during restow"
+    sentinel_content="$(<"${run_tmpdir}/sentinel.txt")"
+    [[ "$sentinel_content" == "keep" ]] || fail "unrelated sentinel content must stay unchanged"
+
+    # Real Stow failure after the conflict check passes: a read-only target
+    # directory makes GNU Stow fail during link creation after snapshots start.
+    real_fail_home="${tmpdir}/real-fail-home"
+    real_fail_dotfiles="${tmpdir}/real-fail-dotfiles"
+    mkdir -p "${real_fail_dotfiles}/parts" "${real_fail_dotfiles}/common/basepkg/locked" "${real_fail_home}/locked"
+    printf 'managed\n' > "${real_fail_dotfiles}/common/basepkg/locked/item"
+    write_dotfiles_config "$real_fail_home" "$real_fail_dotfiles"
+    chmod 555 "${real_fail_home}/locked"
+    status=0
+    output="$(
+        with_test_home "$real_fail_home" env TMPDIR="$run_tmpdir" bash "$ENVMAKER_SH" --yes execstow restow </dev/null 2>&1
+    )" || status=$?
+    chmod 755 "${real_fail_home}/locked"
+
+    [[ $status -ne 0 ]] || fail "real restow must fail when Stow cannot write into a read-only target directory"
+    assert_contains "$output" "Stow failed in ${real_fail_dotfiles}/common" "real Stow failure diagnostic must be preserved"
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "failing real Stow call during restow"
+    sentinel_content="$(<"${run_tmpdir}/sentinel.txt")"
+    [[ "$sentinel_content" == "keep" ]] || fail "unrelated sentinel content must stay unchanged"
+
+    # Negative control 1: the TMPDIR leftover check must fail when a tmp.* file remains.
+    printf 'keep\n' > "${negative_tmpdir}/sentinel.txt"
+    printf 'leaked\n' > "${negative_tmpdir}/tmp.leaked"
+    neg_status=0
+    neg_output="$(
+        (assert_tmpdir_only_sentinel "$negative_tmpdir" "sentinel.txt" "negative control") 2>&1
+    )" || neg_status=$?
+    [[ $neg_status -ne 0 ]] || fail "negative control: assert_tmpdir_only_sentinel must fail when a tmp.* file remains"
+    assert_contains "$neg_output" "tmp.leaked" "negative control must report the leaked tmp.* file"
+
+    # Negative control 2: without the conflicting symlink, the same restow succeeds and leaves only the sentinel.
+    output="$(
+        with_test_home "$clean_home" env TMPDIR="$run_tmpdir" bash "$ENVMAKER_SH" --yes execstow restow </dev/null 2>&1
+    )"
+    [[ -L "${clean_home}/.testrc" ]] || fail "clean restow control must link .testrc"
+    assert_contains "$output" "Linked" "clean restow control must report the new link"
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "successful restow control"
+}
+
+test_restow_cleans_up_first_snapshot_when_second_allocation_fails() {
+    local tmpdir
+    local test_home
+    local dotfiles_dir
+    local run_tmpdir
+    local fake_bin
+    local real_mktemp
+    local mktemp_log
+    local first_snapshot_record
+    local first_snapshot_path
+    local sentinel_content
+    local status
+    local output
+
+    tmpdir="$(mktemp -d "$TMPDIR/case.XXXXXX")"
+    test_home="${tmpdir}/home"
+    dotfiles_dir="${tmpdir}/dotfiles"
+    run_tmpdir="${tmpdir}/run-tmp"
+    fake_bin="${tmpdir}/fake-bin"
+    mktemp_log="${tmpdir}/mktemp.log"
+    first_snapshot_record="${tmpdir}/first_snapshot.path"
+    real_mktemp="$(command -v mktemp)"
+    mkdir -p "${dotfiles_dir}/parts" "${dotfiles_dir}/common/basepkg" "$test_home" "$run_tmpdir" "$fake_bin"
+    printf 'managed\n' > "${dotfiles_dir}/common/basepkg/.testrc"
+    printf 'keep\n' > "${run_tmpdir}/sentinel.txt"
+    write_dotfiles_config "$test_home" "$dotfiles_dir"
+
+    cat > "${fake_bin}/mktemp" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+real_mktemp=$(printf '%q' "$real_mktemp")
+mktemp_log=$(printf '%q' "$mktemp_log")
+first_snapshot_record=$(printf '%q' "$first_snapshot_record")
+target_marker=$(printf '%q' "${test_home}/.testrc")
+
+if [[ -f "\$mktemp_log" ]]; then
+    while IFS= read -r existing_path; do
+        if [[ -n "\$existing_path" && -f "\$existing_path" ]] && grep -Fq -- "\$target_marker" "\$existing_path"; then
+            printf '%s\n' "\$existing_path" > "\$first_snapshot_record"
+            printf 'mktemp: injected second snapshot allocation failure\n' >&2
+            exit 42
+        fi
+    done < "\$mktemp_log"
+fi
+
+created="\$("\$real_mktemp" "\$@")"
+printf '%s\n' "\$created" >> "\$mktemp_log"
+printf '%s\n' "\$created"
+EOF
+    chmod +x "${fake_bin}/mktemp"
+
+    status=0
+    output="$(
+        with_test_home "$test_home" env TMPDIR="$run_tmpdir" PATH="${fake_bin}:${PATH}" \
+            bash "$ENVMAKER_SH" --yes execstow restow </dev/null 2>&1
+    )" || status=$?
+
+    [[ $status -eq 42 ]] || fail "injected second snapshot failure must preserve exit status 42 (got $status)"
+    assert_contains "$output" "mktemp: injected second snapshot allocation failure" "injected mktemp diagnostic must be preserved"
+    [[ -f "$first_snapshot_record" ]] || fail "test shim must observe the live first snapshot before failing the second allocation"
+    first_snapshot_path="$(<"$first_snapshot_record")"
+    [[ -n "$first_snapshot_path" && ! -e "$first_snapshot_path" ]] \
+        || fail "first snapshot file must be removed when second snapshot allocation fails: $first_snapshot_path"
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "injected second snapshot allocation failure"
+    sentinel_content="$(<"${run_tmpdir}/sentinel.txt")"
+    [[ "$sentinel_content" == "keep" ]] || fail "unrelated sentinel content must stay unchanged"
+}
+
+test_restow_cleans_up_temp_files_on_sigterm() {
+    local tmpdir
+    local test_home
+    local dotfiles_dir
+    local run_tmpdir
+    local fake_bin
+    local real_mktemp
+    local mktemp_log
+    local first_snapshot_record
+    local first_snapshot_path
+    local sentinel_content
+    local ready_fifo
+    local release_fifo
+    local ready_line
+    local child_pid
+    local status
+    local sig_output
+
+    tmpdir="$(mktemp -d "$TMPDIR/case.XXXXXX")"
+    test_home="${tmpdir}/home"
+    dotfiles_dir="${tmpdir}/dotfiles"
+    run_tmpdir="${tmpdir}/run-tmp"
+    fake_bin="${tmpdir}/fake-bin"
+    mktemp_log="${tmpdir}/mktemp.log"
+    first_snapshot_record="${tmpdir}/first_snapshot.path"
+    ready_fifo="${tmpdir}/ready.fifo"
+    release_fifo="${tmpdir}/release.fifo"
+    real_mktemp="$(command -v mktemp)"
+    mkdir -p "${dotfiles_dir}/parts" "${dotfiles_dir}/common/basepkg" "$test_home" "$run_tmpdir" "$fake_bin"
+    mkfifo "$ready_fifo" "$release_fifo"
+    printf 'managed\n' > "${dotfiles_dir}/common/basepkg/.testrc"
+    printf 'keep\n' > "${run_tmpdir}/sentinel.txt"
+    write_dotfiles_config "$test_home" "$dotfiles_dir"
+
+    cat > "${fake_bin}/mktemp" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+real_mktemp=$(printf '%q' "$real_mktemp")
+mktemp_log=$(printf '%q' "$mktemp_log")
+first_snapshot_record=$(printf '%q' "$first_snapshot_record")
+release_fifo=$(printf '%q' "$release_fifo")
+target_marker=$(printf '%q' "${test_home}/.testrc")
+
+if [[ -f "\$mktemp_log" ]]; then
+    while IFS= read -r existing_path; do
+        if [[ -n "\$existing_path" && -f "\$existing_path" ]] && grep -Fq -- "\$target_marker" "\$existing_path"; then
+            printf '%s\n' "\$existing_path" > "\$first_snapshot_record"
+            printf 'ready\n' >&3
+            IFS= read -r _ < "\$release_fifo" || true
+            exit 1
+        fi
+    done < "\$mktemp_log"
+fi
+
+created="\$("\$real_mktemp" "\$@")"
+printf '%s\n' "\$created" >> "\$mktemp_log"
+printf '%s\n' "\$created"
+EOF
+    chmod +x "${fake_bin}/mktemp"
+
+    HOME="$test_home" \
+    XDG_CONFIG_HOME="$test_home/.config" \
+    XDG_STATE_HOME="$test_home/.local/state" \
+    XDG_DATA_HOME="$test_home/.local/share" \
+    XDG_CACHE_HOME="$test_home/.cache" \
+    TERM=dumb \
+    TMPDIR="$run_tmpdir" \
+    PATH="${fake_bin}:${PATH}" \
+        bash "$ENVMAKER_SH" --yes execstow restow </dev/null >"${tmpdir}/sig.out" 2>&1 3>"$ready_fifo" &
+    child_pid=$!
+
+    ready_line=""
+    IFS= read -r ready_line < "$ready_fifo" || true
+    if [[ "$ready_line" != "ready" ]]; then
+        wait "$child_pid" || true
+        fail "envmaker.sh did not reach the snapshot handshake before exiting"
+    fi
+
+    kill -TERM "$child_pid"
+    printf 'go\n' > "$release_fifo"
+
+    status=0
+    wait "$child_pid" || status=$?
+
+    [[ $status -eq 143 ]] || fail "SIGTERM must exit 143 after cleanup (got $status)"
+    sig_output="$(<"${tmpdir}/sig.out")"
+    assert_not_contains "$sig_output" "Failed at" "SIGTERM cleanup must not emit ERR trap output"
+    assert_not_contains "$sig_output" "Trace:" "SIGTERM cleanup must not emit ERR trap trace"
+    [[ -f "$first_snapshot_record" ]] || fail "test shim must record the live first snapshot path"
+    first_snapshot_path="$(<"$first_snapshot_record")"
+    [[ -n "$first_snapshot_path" && ! -e "$first_snapshot_path" ]] \
+        || fail "first snapshot file must be removed on SIGTERM: $first_snapshot_path"
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "SIGTERM during restow"
+    sentinel_content="$(<"${run_tmpdir}/sentinel.txt")"
+    [[ "$sentinel_content" == "keep" ]] || fail "unrelated sentinel content must stay unchanged"
+}
+
+test_non_zero_exit_omits_err_trap_trace() {
+    local tmpdir
+    local test_home
+    local run_tmpdir
+    local stdout_file
+    local stderr_file
+    local stdout
+    local stderr
+    local help_stdout
+    local expected_stdout
+    local sentinel_content
+    local status
+
+    tmpdir="$(mktemp -d "$TMPDIR/case.XXXXXX")"
+    test_home="${tmpdir}/home"
+    run_tmpdir="${tmpdir}/run-tmp"
+    stdout_file="${tmpdir}/stdout"
+    stderr_file="${tmpdir}/stderr"
+    mkdir -p "$test_home" "$run_tmpdir"
+    printf 'keep\n' > "${run_tmpdir}/sentinel.txt"
+
+    help_stdout="$(
+        TMPDIR="$run_tmpdir" HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" TERM=dumb bash "$ENVMAKER_SH" --help </dev/null
+    )"
+    expected_stdout="$(printf 'Unknown option: --no-such-option\n%s' "$help_stdout")"
+
+    status=0
+    TMPDIR="$run_tmpdir" HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" TERM=dumb bash "$ENVMAKER_SH" --no-such-option </dev/null >"$stdout_file" 2>"$stderr_file" || status=$?
+
+    stdout="$(<"$stdout_file")"
+    stderr="$(<"$stderr_file")"
+    [[ $status -eq 1 ]] || fail "unknown option must exit 1 (got $status)"
+    [[ -z "$stderr" ]] || fail "unknown option must not write to stderr (got: $stderr)"
+    assert_not_contains "$stdout" "Failed at" "unknown option must not emit ERR trap output on stdout"
+    assert_not_contains "$stdout" "Trace:" "unknown option must not emit ERR trap trace on stdout"
+    [[ "$stdout" == "$expected_stdout" ]] || fail "unknown option stdout must contain only the error and usage text"
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "unknown option usage error"
+    sentinel_content="$(<"${run_tmpdir}/sentinel.txt")"
+    [[ "$sentinel_content" == "keep" ]] || fail "unrelated sentinel content must stay unchanged"
+
+    status=0
+    TMPDIR="$run_tmpdir" HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" TERM=dumb bash "$ENVMAKER_SH" --source "a=${tmpdir}" --dotfiles-dir "$tmpdir" listdirs </dev/null >"$stdout_file" 2>"$stderr_file" || status=$?
+
+    stdout="$(<"$stdout_file")"
+    stderr="$(<"$stderr_file")"
+    [[ $status -eq 1 ]] || fail "conflicting --source and --dotfiles-dir refusal must exit 1 (got $status)"
+    assert_contains "$stderr" "Cannot combine --source with --dotfiles-dir" "refusal must report the conflict on stderr"
+    assert_not_contains "$stdout" "Failed at" "refused run must not emit ERR trap output on stdout"
+    assert_not_contains "$stdout" "Trace:" "refused run must not emit ERR trap trace on stdout"
+    [[ -z "$stdout" ]] || fail "refused run must not write to stdout (got: $stdout)"
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "conflicting option refusal"
+}
+
+# Conflict checks: one execstow run reports the conflicts of every selected
+# part. Each part is checked right before it changes anything; from the first
+# part with a conflict on, nothing more is changed. Sets cf_* variables for a
+# dotfiles tree with the parts parts/role/ and common/ (both selected, role
+# first) and an executable post-stow hook that touches cf_marker.
+conflict_fixture() {
+    cf_root="$(mktemp -d "$TMPDIR/conflict.XXXXXX")"
+    cf_home="${cf_root}/home"
+    cf_repo="${cf_root}/dotfiles"
+    cf_marker="${cf_root}/hook_ran"
+    cf_common="${cf_repo}/common"
+    cf_role="${cf_repo}/parts/role"
+    mkdir -p "$cf_home" "${cf_root}/elsewhere" "${cf_repo}/rules" "${cf_repo}/hooks/post-stow.d"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "${cf_repo}/rules/role"
+    chmod +x "${cf_repo}/rules/role"
+    printf '#!/usr/bin/env bash\ntouch %q\n' "$cf_marker" > "${cf_repo}/hooks/post-stow.d/10-probe"
+    chmod +x "${cf_repo}/hooks/post-stow.d/10-probe"
+    write_dotfiles_config "$cf_home" "$cf_repo"
+}
+
+# Writes CONTENT to the package file PATH, creating its directories.
+package_file() {
+    mkdir -p "$(dirname "$1")"
+    printf '%s\n' "$2" > "$1"
+}
+
+# Runs execstow COMMAND in MODE (real or dry-run) on the conflict fixture.
+conflict_run() {
+    local mode="$1"
+    local stowcmd="$2"
+    local args=(--yes)
+
+    [[ "$mode" == real ]] || args+=(--dry-run)
+    cf_mode="$mode"
+    cf_status=0
+    cf_output="$(with_test_home "$cf_home" bash "$ENVMAKER_SH" "${args[@]}" execstow "$stowcmd" </dev/null 2>&1)" || cf_status=$?
+}
+
+# The last run failed with COUNT conflicts in PARTS parts after APPLIED parts
+# had been completed (real run), and ran no post-stow hook.
+assert_stopped_with_conflicts() {
+    local count="$1"
+    local parts="$2"
+    local applied="$3"
+    local context="$4"
+    local expected="execstow stopped: ${count} conflict(s) in ${parts} part(s), listed above; nothing was changed."
+
+    if [[ "$cf_mode" == real ]]; then
+        expected="execstow stopped: ${count} conflict(s) in ${parts} part(s), listed above; ${applied} part(s) were completed before the first problem, and the parts after it were only checked."
+    fi
+    [[ $cf_status -ne 0 ]] || fail "${context}: a run with conflicts must fail (output: ${cf_output})"
+    assert_contains "$cf_output" "$expected" "${context}: the run must stop with all conflicts counted"
+    assert_not_contains "$cf_output" "Processed " "${context}: a run with conflicts must not report success"
+    [[ ! -e "$cf_marker" ]] || fail "${context}: post-stow hooks must not run after conflicts"
+}
+
+# The run succeeded and, in a real run, ran the post-stow hook.
+assert_succeeded() {
+    local mode="$1"
+    local context="$2"
+
+    [[ $cf_status -eq 0 ]] || fail "${context}: the run must succeed (output: ${cf_output})"
+    assert_not_contains "$cf_output" "would cause conflicts" "${context}: no conflict may be reported"
+    if [[ "$mode" == real ]]; then
+        [[ -e "$cf_marker" ]] || fail "${context}: a successful real run must run the post-stow hook"
+    fi
+}
+
+test_execstow_reports_conflicts_of_all_parts_in_one_run() {
+    local stowcmd
+    local mode
+    local context
+
+    for stowcmd in restow stow; do
+        for mode in dry-run real; do
+            context="${stowcmd} ${mode}"
+            conflict_fixture
+            package_file "${cf_common}/basepkg/.base-blocked" base
+            package_file "${cf_common}/basepkg/.base-free" base
+            package_file "${cf_role}/rolepkg/.role-blocked" role
+            package_file "${cf_role}/rolepkg/.role-free" role
+            ln -s "${cf_root}/elsewhere/base" "${cf_home}/.base-blocked"
+            ln -s "${cf_root}/elsewhere/role" "${cf_home}/.role-blocked"
+            # A pending backup in a part checked after the first conflict.
+            printf 'mine\n' > "${cf_home}/.base-free"
+
+            conflict_run "$mode" "$stowcmd"
+            assert_contains "$cf_output" "existing target is not owned by stow: .base-blocked" "${context}: the common part's conflict must be reported"
+            assert_contains "$cf_output" "existing target is not owned by stow: .role-blocked" "${context}: the role part's conflict must be reported in the same run"
+            assert_contains "$cf_output" "WARNING! stowing basepkg in ${cf_common} would cause conflicts:" "${context}: each conflict must name its part"
+            assert_contains "$cf_output" "WARNING! stowing rolepkg in ${cf_role} would cause conflicts:" "${context}: each conflict must name its part"
+            assert_stopped_with_conflicts 2 2 0 "$context"
+            assert_not_contains "$cf_output" "Backing up" "${context}: nothing may be backed up after a known conflict"
+            [[ "$(readlink "${cf_home}/.base-blocked")" == "${cf_root}/elsewhere/base" ]] || fail "${context}: the common blocker must stay"
+            [[ "$(readlink "${cf_home}/.role-blocked")" == "${cf_root}/elsewhere/role" ]] || fail "${context}: the role blocker must stay"
+            [[ ! -e "${cf_home}/.role-free" && ! -L "${cf_home}/.role-free" ]] || fail "${context}: nothing may be linked"
+            [[ -f "${cf_home}/.base-free" && ! -L "${cf_home}/.base-free" && "$(<"${cf_home}/.base-free")" == mine ]] \
+                || fail "${context}: the file that a real run would back up must stay in place"
+            [[ ! -e "${cf_home}/.base-free.orig" ]] || fail "${context}: no backup may be made"
+        done
+    done
+}
+
+# A part that conflicts with what an earlier part linked: the earlier part is
+# applied, the conflicting part and later ones are not.
+test_execstow_stops_at_a_conflict_with_an_earlier_part() {
+    conflict_fixture
+    package_file "${cf_role}/rolepkg/.shared" role
+    package_file "${cf_role}/rolepkg/.role-free" role
+    package_file "${cf_common}/basepkg/.shared" base
+    package_file "${cf_common}/basepkg/.base-free" base
+
+    conflict_run real stow
+    assert_contains "$cf_output" "existing target is not owned by stow: .shared" "the conflict with the earlier part must be reported"
+    assert_stopped_with_conflicts 1 1 1 "real stow"
+    [[ "${cf_home}/.shared" -ef "${cf_role}/rolepkg/.shared" ]] || fail "the earlier part must be applied"
+    [[ ! -e "${cf_home}/.base-free" && ! -L "${cf_home}/.base-free" ]] || fail "the conflicting part must not be applied"
+}
+
+# One part has a pending unfold and a pending backup next to unrelated
+# blockers, and one blocker lies below the pending unfold. The dry-run must
+# not skip them and the real run must report them before any preparation.
+test_restow_reports_blockers_next_to_pending_backup_and_unfold() {
+    local mode
+    local shared_dir
+    local fold_text
+    local stow_bin="/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow"
+
+    for mode in dry-run real; do
+        conflict_fixture
+        shared_dir="${cf_home}/.config/environment.d"
+        package_file "${cf_common}/ownerpkg/.config/environment.d/90-owner.conf" owner
+        package_file "${cf_role}/otherpkg/.config/environment.d/89-other.conf" other
+        # Below the pending unfold: both parts ship this file.
+        package_file "${cf_role}/otherpkg/.config/environment.d/90-owner.conf" other
+        package_file "${cf_role}/otherpkg/.rolerc" role
+        package_file "${cf_role}/otherpkg/.blocked" role
+        mkdir -p "${cf_home}/.config"
+        (cd "$cf_common" && with_test_home "$cf_home" "$stow_bin" --target="$cf_home" --stow ownerpkg)
+        [[ -L "$shared_dir" ]] || fail "precondition setup must fold .config/environment.d into the common part"
+        fold_text="$(readlink "$shared_dir")"
+        printf 'mine\n' > "${cf_home}/.rolerc"
+        ln -s "${cf_root}/elsewhere/blocked" "${cf_home}/.blocked"
+
+        conflict_run "$mode" restow
+        assert_contains "$cf_output" "existing target is not owned by stow: .blocked" "${mode}: a blocker next to pending preparation must be reported"
+        assert_contains "$cf_output" "existing target is not owned by stow: .config/environment.d/90-owner.conf" "${mode}: a blocker below a pending unfold must be reported"
+        assert_not_contains "$cf_output" "Skipping Stow simulation" "${mode}: no part may be skipped before its conflicts are known"
+        assert_not_contains "$cf_output" ".rolerc" "${mode}: a file the preparation would back up is no conflict"
+        assert_stopped_with_conflicts 2 1 0 "$mode"
+        assert_not_contains "$cf_output" "Backing up" "${mode}: nothing may be backed up after a known conflict"
+        assert_not_contains "$cf_output" "Unfolding" "${mode}: nothing may be unfolded after a known conflict"
+        [[ "$(readlink "$shared_dir")" == "$fold_text" ]] || fail "${mode}: the folded link must stay unchanged"
+        [[ "$(<"${cf_home}/.rolerc")" == mine && ! -e "${cf_home}/.rolerc.orig" ]] || fail "${mode}: the file must not be backed up"
+        [[ "$(readlink "${cf_home}/.blocked")" == "${cf_root}/elsewhere/blocked" ]] || fail "${mode}: the blocker must stay"
+        [[ ! -e "${cf_common}/ownerpkg/.config/environment.d/89-other.conf" ]] || fail "${mode}: nothing may be linked through the fold"
+    done
+
+    # Without the blockers, the same pending backup and unfold are no conflict.
+    conflict_fixture
+    shared_dir="${cf_home}/.config/environment.d"
+    package_file "${cf_common}/ownerpkg/.config/environment.d/90-owner.conf" owner
+    package_file "${cf_role}/otherpkg/.config/environment.d/89-other.conf" other
+    package_file "${cf_role}/otherpkg/.rolerc" role
+    mkdir -p "${cf_home}/.config"
+    (cd "$cf_common" && with_test_home "$cf_home" "$stow_bin" --target="$cf_home" --stow ownerpkg)
+    printf 'mine\n' > "${cf_home}/.rolerc"
+    conflict_run real restow
+    assert_succeeded real "pending preparation alone"
+    [[ -d "$shared_dir" && ! -L "$shared_dir" ]] || fail "the fold must be unfolded"
+    [[ "${shared_dir}/89-other.conf" -ef "${cf_role}/otherpkg/.config/environment.d/89-other.conf" ]] || fail "the role file must be linked"
+    [[ "$(<"${cf_home}/.rolerc.orig")" == mine && "${cf_home}/.rolerc" -ef "${cf_role}/otherpkg/.rolerc" ]] || fail "the file must be backed up and linked"
+}
+
+# The check follows the real walk below a pending unfold: a nested fold that
+# the real preparation unfolds in turn is no conflict.
+test_restow_check_follows_nested_unfolds() {
+    local stow_bin="/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow"
+
+    conflict_fixture
+    package_file "${cf_common}/ownerpkg/.apps/tool/owned.conf" owner
+    package_file "${cf_role}/otherpkg/.apps/tool/other.conf" other
+    # Nothing at .apps yet: Stow folds all of .apps into the common part.
+    (cd "$cf_common" && with_test_home "$cf_home" "$stow_bin" --target="$cf_home" --stow ownerpkg)
+    [[ -L "${cf_home}/.apps" ]] || fail "precondition setup must fold .apps into the common part"
+
+    conflict_run dry-run restow
+    assert_succeeded dry-run "nested unfold dry-run"
+    assert_contains "$cf_output" "Would unfold directory symlink ${cf_home}/.apps (owned by" "dry-run must announce the top unfold"
+    assert_contains "$cf_output" "Would unfold directory symlink ${cf_home}/.apps/tool (owned by" "dry-run must announce the nested unfold"
+    [[ -L "${cf_home}/.apps" ]] || fail "dry-run must leave the fold in place"
+
+    conflict_run real restow
+    assert_succeeded real "nested unfold"
+    assert_contains "$cf_output" "Unfolding directory symlink ${cf_home}/.apps/tool" "the real run must unfold the nested fold"
+    [[ -d "${cf_home}/.apps/tool" && ! -L "${cf_home}/.apps/tool" ]] || fail "the nested fold must become a real directory"
+    [[ "${cf_home}/.apps/tool/other.conf" -ef "${cf_role}/otherpkg/.apps/tool/other.conf" ]] || fail "the role file must be linked"
+    [[ "${cf_home}/.apps/tool/owned.conf" -ef "${cf_common}/ownerpkg/.apps/tool/owned.conf" ]] || fail "the owner's file must stay linked"
+}
+
+# --ignore in ~/.stowrc or in the part's own .stowrc: the check and the
+# preparation skip what the real Stow call skips.
+test_execstow_honors_stowrc_ignore_patterns() {
+    local location
+    local mode
+    local context
+
+    for location in home part; do
+        for mode in dry-run real; do
+            context="${location} .stowrc ${mode}"
+            conflict_fixture
+            package_file "${cf_role}/rolepkg/.role-free" role
+            package_file "${cf_common}/basepkg/.ignored" base
+            package_file "${cf_common}/basepkg/.kept" base
+            package_file "${cf_common}/basepkg/.valid" base
+            if [[ "$location" == home ]]; then
+                printf '%s\n' '--ignore=^\.ignored$ --ignore=^\.kept$' > "${cf_home}/.stowrc"
+            else
+                printf '%s\n' '--ignore=^\.ignored$ --ignore=^\.kept$' > "${cf_common}/.stowrc"
+            fi
+            ln -s "${cf_root}/elsewhere/ignored" "${cf_home}/.ignored"
+            printf 'mine\n' > "${cf_home}/.kept"
+
+            conflict_run "$mode" restow
+            assert_succeeded "$mode" "$context"
+            assert_not_contains "$cf_output" ".kept" "${context}: an ignored file must not be backed up"
+            [[ "$(readlink "${cf_home}/.ignored")" == "${cf_root}/elsewhere/ignored" ]] || fail "${context}: the ignored link must stay"
+            [[ "$(<"${cf_home}/.kept")" == mine && ! -e "${cf_home}/.kept.orig" ]] || fail "${context}: the ignored file must stay in place"
+            if [[ "$mode" == real ]]; then
+                [[ "${cf_home}/.valid" -ef "${cf_common}/basepkg/.valid" ]] || fail "${context}: the other file must be linked"
+            fi
+        done
+    done
+}
+
+# --dotfiles in a part's .stowrc: the check and the preparation use Stow's
+# mapped names.
+test_execstow_maps_dotfiles_like_stow() {
+    local mode
+
+    for mode in dry-run real; do
+        conflict_fixture
+        package_file "${cf_role}/rolepkg/.free" role
+        package_file "${cf_common}/basepkg/dot-mapped" base
+        package_file "${cf_common}/basepkg/.alpha" base
+        printf '%s\n' '--dotfiles' > "${cf_common}/.stowrc"
+        ln -s "${cf_root}/elsewhere/mapped" "${cf_home}/.mapped"
+        printf 'mine\n' > "${cf_home}/.alpha"
+
+        conflict_run "$mode" restow
+        assert_contains "$cf_output" "existing target is not owned by stow: .mapped" "${mode}: the mapped name's conflict must be reported"
+        if [[ "$mode" == real ]]; then
+            assert_stopped_with_conflicts 1 1 1 "$mode"
+            [[ "${cf_home}/.free" -ef "${cf_role}/rolepkg/.free" ]] || fail "${mode}: the earlier part must be applied"
+        else
+            assert_stopped_with_conflicts 1 1 0 "$mode"
+        fi
+        [[ "$(<"${cf_home}/.alpha")" == mine && ! -e "${cf_home}/.alpha.orig" ]] || fail "${mode}: the conflicting part's file must not be backed up"
+        [[ "$(readlink "${cf_home}/.mapped")" == "${cf_root}/elsewhere/mapped" ]] || fail "${mode}: the blocker must stay"
+    done
+
+    # Without the blocker, the mapped file is backed up and linked.
+    for mode in dry-run real; do
+        conflict_fixture
+        package_file "${cf_role}/rolepkg/.free" role
+        package_file "${cf_common}/basepkg/dot-rc" base
+        printf '%s\n' '--dotfiles' > "${cf_common}/.stowrc"
+        printf 'mine\n' > "${cf_home}/.rc"
+
+        conflict_run "$mode" restow
+        assert_succeeded "$mode" "mapped backup ${mode}"
+        if [[ "$mode" == real ]]; then
+            [[ "$(<"${cf_home}/.rc.orig")" == mine ]] || fail "the mapped target must be backed up"
+            [[ "${cf_home}/.rc" -ef "${cf_common}/basepkg/dot-rc" ]] || fail "the mapped target must be linked"
+        else
+            assert_contains "$cf_output" "Would back up existing file ${cf_home}/.rc to ${cf_home}/.rc.orig" "dry-run must announce the mapped backup"
+        fi
+    done
+}
+
+# An earlier part installs ~/.stow-global-ignore; the later part's real Stow
+# call reads it, and so does its check.
+test_restow_honors_ignore_file_installed_by_an_earlier_part() {
+    conflict_fixture
+    package_file "${cf_role}/rolepkg/.stow-global-ignore" '\.ignored'
+    package_file "${cf_common}/basepkg/.ignored" base
+    package_file "${cf_common}/basepkg/.valid" base
+    ln -s "${cf_root}/elsewhere/ignored" "${cf_home}/.ignored"
+
+    conflict_run real restow
+    assert_succeeded real "ignore file from an earlier part"
+    [[ "${cf_home}/.stow-global-ignore" -ef "${cf_role}/rolepkg/.stow-global-ignore" ]] || fail "the earlier part must install the ignore file"
+    [[ "$(readlink "${cf_home}/.ignored")" == "${cf_root}/elsewhere/ignored" ]] || fail "the ignored link must stay"
+    [[ "${cf_home}/.valid" -ef "${cf_common}/basepkg/.valid" ]] || fail "the other file must be linked"
+}
+
+# A backup name that a package path needs is a conflict, in the same part
+# (also with a numbered name) and in a later part. Backing up a file to a name
+# that the next backup then moves aside again is none.
+test_restow_reports_backup_name_collisions() {
+    local mode
+
+    for mode in dry-run real; do
+        conflict_fixture
+        package_file "${cf_role}/rolepkg/.alpha" role
+        package_file "${cf_role}/rolepkg/.alpha.orig/child" role
+        printf 'mine\n' > "${cf_home}/.alpha"
+        conflict_run "$mode" restow
+        assert_contains "$cf_output" "existing target .alpha.orig since neither a link nor a directory" "${mode}: the occupied backup name must be a conflict"
+        assert_stopped_with_conflicts 1 1 0 "$mode same part"
+        [[ "$(<"${cf_home}/.alpha")" == mine && ! -e "${cf_home}/.alpha.orig" ]] || fail "${mode}: the file must not be moved"
+
+        conflict_fixture
+        package_file "${cf_role}/rolepkg/.alpha" role
+        package_file "${cf_role}/rolepkg/.alpha.orig.1/child" role
+        printf 'mine\n' > "${cf_home}/.alpha"
+        printf 'older\n' > "${cf_home}/.alpha.orig"
+        conflict_run "$mode" restow
+        assert_contains "$cf_output" "existing target .alpha.orig.1 since neither a link nor a directory" "${mode}: the numbered backup name must be a conflict"
+        assert_stopped_with_conflicts 1 1 0 "$mode numbered"
+        [[ "$(<"${cf_home}/.alpha")" == mine && "$(<"${cf_home}/.alpha.orig")" == older && ! -e "${cf_home}/.alpha.orig.1" ]] \
+            || fail "${mode}: the files must stay in place"
+
+        conflict_fixture
+        package_file "${cf_role}/rolepkg/.alpha" role
+        package_file "${cf_role}/rolepkg/.alpha.orig" role
+        printf 'mine\n' > "${cf_home}/.alpha"
+        conflict_run "$mode" restow
+        assert_succeeded "$mode" "${mode} chained backups"
+        if [[ "$mode" == real ]]; then
+            [[ "$(<"${cf_home}/.alpha.orig.orig")" == mine ]] || fail "the moved file must be moved aside again"
+            [[ "${cf_home}/.alpha.orig" -ef "${cf_role}/rolepkg/.alpha.orig" ]] || fail "the backup name must be linked"
+        else
+            assert_contains "$cf_output" "Would back up existing file ${cf_home}/.alpha.orig to ${cf_home}/.alpha.orig.orig" "dry-run must announce the second backup"
+        fi
+    done
+
+    # A later part needs the backup name an earlier part used.
+    conflict_fixture
+    package_file "${cf_role}/rolepkg/.alpha" role
+    package_file "${cf_common}/basepkg/.alpha.orig/child" base
+    printf 'mine\n' > "${cf_home}/.alpha"
+    conflict_run real restow
+    assert_contains "$cf_output" "existing target .alpha.orig since neither a link nor a directory" "the earlier part's backup name must be a conflict for the later part"
+    assert_stopped_with_conflicts 1 1 1 "later part"
+    [[ "$(<"${cf_home}/.alpha.orig")" == mine && "${cf_home}/.alpha" -ef "${cf_role}/rolepkg/.alpha" ]] || fail "the earlier part must be applied"
+}
+
+# An earlier part restows its own fold into a real directory without an entry
+# it ignores; the later part ships that entry. Real run only: the dry-run
+# checks the later part against the fold as it is now, which still exposes
+# that entry (documented dry-run scope).
+test_restow_after_an_earlier_part_replaced_its_fold() {
+    local stow_bin="/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow"
+
+    conflict_fixture
+    package_file "${cf_role}/rolepkg/.bundle/own" role
+    package_file "${cf_role}/rolepkg/.bundle/stale" role
+    package_file "${cf_role}/rolepkg/.stow-local-ignore" stale
+    package_file "${cf_common}/basepkg/.bundle/stale" base
+    (cd "$cf_role" && with_test_home "$cf_home" "$stow_bin" --target="$cf_home" --stow rolepkg)
+    [[ -L "${cf_home}/.bundle" ]] || fail "precondition setup must fold .bundle into the role part"
+
+    conflict_run real restow
+    assert_succeeded real "replaced fold"
+    [[ -d "${cf_home}/.bundle" && ! -L "${cf_home}/.bundle" ]] || fail "the fold must be a real directory"
+    [[ "${cf_home}/.bundle/own" -ef "${cf_role}/rolepkg/.bundle/own" ]] || fail "the role file must be linked"
+    [[ "${cf_home}/.bundle/stale" -ef "${cf_common}/basepkg/.bundle/stale" ]] || fail "the later part's file must be linked"
+}
+
+# A part whose preparation would move aside a Stow settings file in the home
+# (~/.stowrc, ~/.stow-global-ignore) that its check read stops before any
+# change: the real Stow call would run with other settings than the check.
+test_restow_reports_settings_files_the_preparation_would_move() {
+    local settings
+    local mode
+    local context
+    local rule
+
+    for settings in .stowrc .stow-global-ignore; do
+        for mode in dry-run real; do
+            context="${settings} ${mode}"
+            rule='--ignore=^\.blocked$'
+            [[ "$settings" == .stowrc ]] || rule='\.blocked'
+            conflict_fixture
+            package_file "${cf_role}/rolepkg/.blocked" role
+            package_file "${cf_role}/rolepkg/${settings}" '# package settings'
+            printf '%s\n' "$rule" > "${cf_home}/${settings}"
+            ln -s "${cf_root}/elsewhere/blocked" "${cf_home}/.blocked"
+
+            conflict_run "$mode" restow
+            assert_contains "$cf_output" "backing up existing target ${settings} to ${settings}.orig would change the Stow settings" "${context}: moving the settings file must be reported"
+            assert_stopped_with_conflicts 1 1 0 "$context"
+            assert_not_contains "$cf_output" "Backing up" "${context}: nothing may be backed up"
+            [[ -f "${cf_home}/${settings}" && ! -L "${cf_home}/${settings}" && "$(<"${cf_home}/${settings}")" == "$rule" ]] \
+                || fail "${context}: the settings file must stay in place"
+            [[ ! -e "${cf_home}/${settings}.orig" ]] || fail "${context}: no backup may be made"
+            [[ "$(readlink "${cf_home}/.blocked")" == "${cf_root}/elsewhere/blocked" ]] || fail "${context}: the ignored link must stay"
+        done
+    done
+}
+
+test_execstow_preserves_settings_symlink_chains() {
+    local stowcmd mode variant context package settings link source destination rule actual_link
+
+    for stowcmd in stow restow; do
+        for mode in dry-run real; do
+            for variant in home-rc part-rc global-ignore local-ignore future numbered unrelated shadowed; do
+                context="$stowcmd $mode $variant"
+                conflict_fixture
+                package="$cf_role/rolepkg"
+                settings="$cf_home/.stowrc"
+                link=.prefs
+                source=.prefs
+                rule='--ignore=^\.blocked$'
+                case "$variant" in
+                    home-rc)
+                        link=.settings-link
+                        ln -s .prefs "$cf_home/.settings-link"
+                        ;;
+                    part-rc)
+                        settings="$cf_role/.stowrc"
+                        mkdir -p "$cf_home/rules/child"
+                        ln -s rules/child "$cf_home/alias"
+                        link="$cf_home/alias/../.prefs"
+                        source=rules/.prefs
+                        ;;
+                    global-ignore|shadowed)
+                        settings="$cf_home/.stow-global-ignore"
+                        rule='\.blocked'
+                        if [[ "$variant" == shadowed ]]; then
+                            package_file "$package/.stow-local-ignore" "$rule"
+                        fi
+                        ;;
+                    local-ignore)
+                        settings="$package/.stow-local-ignore"
+                        link="$cf_home/.prefs"
+                        rule='\.blocked'
+                        ;;
+                    future)
+                        link=.prefs.orig
+                        ;;
+                    numbered)
+                        link=.prefs.orig.1
+                        printf 'older backup\n' > "$cf_home/.prefs.orig"
+                        ;;
+                    unrelated)
+                        link=.separate-settings
+                        package_file "$cf_home/$link" "$rule"
+                        ;;
+                esac
+
+                destination="$source.orig"
+                [[ "$variant" != numbered ]] || destination="$destination.1"
+                package_file "$package/$source" packaged
+                package_file "$package/.free" packaged
+                package_file "$cf_home/$source" "$rule"
+                package_file "$cf_root/expected-prefs" "$rule"
+                ln -s "$link" "$settings"
+                if [[ "$variant" != future && "$variant" != numbered ]]; then
+                    package_file "$package/.blocked" packaged
+                    ln -s "$cf_root/elsewhere/blocked" "$cf_home/.blocked"
+                fi
+
+                conflict_run "$mode" "$stowcmd"
+                if [[ "$variant" == unrelated || "$variant" == shadowed ]]; then
+                    assert_succeeded "$mode" "$context"
+                    if [[ "$mode" == real ]]; then
+                        cmp -s "$cf_home/$destination" "$cf_root/expected-prefs" || fail "$context: the unrelated backup must be made"
+                        [[ "$cf_home/$source" -ef "$package/$source" ]] || fail "$context: the package file must be linked"
+                        [[ "$cf_home/.free" -ef "$package/.free" ]] || fail "$context: the other package file must be linked"
+                    else
+                        assert_contains "$cf_output" "Would back up existing file $cf_home/$source to $cf_home/$destination" \
+                            "$context: the unrelated backup must be shown"
+                    fi
+                else
+                    assert_stopped_with_conflicts 1 1 0 "$context"
+                    assert_contains "$cf_output" "backing up existing target $source to $destination would change the Stow settings read through $settings" \
+                        "$context: the diagnostic must identify the backup and settings file"
+                    assert_not_contains "$cf_output" "Backing up" "$context: preparation must stop before any backup"
+                fi
+
+                if [[ "$mode" == dry-run || "$variant" != unrelated && "$variant" != shadowed ]]; then
+                    [[ -f "$cf_home/$source" && ! -L "$cf_home/$source" ]] && cmp -s "$cf_home/$source" "$cf_root/expected-prefs" \
+                        || fail "$context: the source must stay in place"
+                    [[ ! -e "$cf_home/$destination" && ! -L "$cf_home/$destination" ]] || fail "$context: the backup must not exist"
+                    [[ ! -e "$cf_home/.free" && ! -L "$cf_home/.free" ]] || fail "$context: no package file may be linked"
+                fi
+                actual_link=$(readlink "$settings") || fail "$context: the settings link must exist"
+                [[ "$actual_link" == "$link" ]] || fail "$context: the settings link must stay in place"
+                if [[ "$variant" == numbered ]]; then
+                    printf 'older backup\n' > "$cf_root/expected-older"
+                    cmp -s "$cf_home/.prefs.orig" "$cf_root/expected-older" || fail "$context: the previous backup must stay in place"
+                elif [[ "$variant" != future ]]; then
+                    actual_link=$(readlink "$cf_home/.blocked") || fail "$context: the ignored link must exist"
+                    [[ "$actual_link" == "$cf_root/elsewhere/blocked" ]] || fail "$context: the ignored link must stay in place"
+                fi
+            done
+        done
+    done
+}
+
+# Two packages of one part under one nested foreign fold: each unfold is
+# planned once.
+test_restow_unfolds_one_nested_fold_for_two_packages() {
+    local mode
+    local count
+    local stow_bin="/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow"
+
+    for mode in dry-run real; do
+        conflict_fixture
+        package_file "${cf_common}/owner/.bundle/tool/keep" owner
+        (cd "$cf_common" && with_test_home "$cf_home" "$stow_bin" --target="$cf_home" --stow owner)
+        [[ -L "${cf_home}/.bundle" ]] || fail "precondition setup must fold .bundle into the common part"
+        package_file "${cf_role}/extra/.bundle/tool/alpha" alpha
+        package_file "${cf_role}/second/.bundle/tool/beta" beta
+
+        conflict_run "$mode" restow
+        assert_succeeded "$mode" "two packages ${mode}"
+        assert_not_contains "$cf_output" "could not readlink" "${mode}: no unfold may be replayed"
+        if [[ "$mode" == dry-run ]]; then
+            count="$(grep -c "Would unfold directory symlink ${cf_home}/.bundle/tool " <<<"$cf_output" || true)"
+            [[ "$count" == 1 ]] || fail "dry-run must announce the nested unfold once (found ${count})"
+        else
+            [[ "${cf_home}/.bundle/tool/keep" -ef "${cf_common}/owner/.bundle/tool/keep" ]] || fail "the owner's file must stay reachable"
+            [[ "${cf_home}/.bundle/tool/alpha" -ef "${cf_role}/extra/.bundle/tool/alpha" ]] || fail "the first package must be linked"
+            [[ "${cf_home}/.bundle/tool/beta" -ef "${cf_role}/second/.bundle/tool/beta" ]] || fail "the second package must be linked"
+        fi
+    done
+}
+
+# Unfolding a foreign fold keeps every path it exposed, also one that the
+# incoming part's own .stowrc ignores.
+test_unfold_keeps_fold_entries_the_incoming_part_ignores() {
+    local mode
+    local tmpdir
+    local output
+    local stow_bin="/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow"
+
+    for mode in dry-run real; do
+        conflict_fixture
+        package_file "${cf_repo}/parts/unselected/owner/.bundle/keep" owner
+        printf '#!/usr/bin/env bash\nexit 1\n' > "${cf_repo}/rules/unselected"
+        chmod +x "${cf_repo}/rules/unselected"
+        (cd "${cf_repo}/parts/unselected" && with_test_home "$cf_home" "$stow_bin" --target="$cf_home" --stow owner)
+        [[ -L "${cf_home}/.bundle" ]] || fail "precondition setup must fold .bundle into the unselected part"
+        package_file "${cf_common}/basepkg/.bundle/new" base
+        printf '%s\n' '--ignore=keep$' > "${cf_common}/.stowrc"
+
+        conflict_run "$mode" restow
+        assert_succeeded "$mode" "ignored fold entry ${mode}"
+        if [[ "$mode" == real ]]; then
+            [[ -d "${cf_home}/.bundle" && ! -L "${cf_home}/.bundle" ]] || fail "the fold must be unfolded"
+            [[ "${cf_home}/.bundle/keep" -ef "${cf_repo}/parts/unselected/owner/.bundle/keep" ]] || fail "the existing entry must stay reachable"
+            [[ "${cf_home}/.bundle/new" -ef "${cf_common}/basepkg/.bundle/new" ]] || fail "the new file must be linked"
+        else
+            [[ -L "${cf_home}/.bundle" ]] || fail "dry-run must leave the fold in place"
+        fi
+    done
+
+    # The same through the legacy completion importer.
+    tmpdir="$(mktemp -d "$TMPDIR/case.XXXXXX")"
+    setup_completion_fixture "$tmpdir"
+    seed_shellinclude_fold "$completion_home" "$completion_dotfiles"
+    mkdir -p "${completion_dotfiles}/parts/application/printf"
+    printf '%s\n' '--ignore=owner\.sh$' > "${completion_dotfiles}/parts/application/printf/.stowrc"
+    output="$(with_test_home "$completion_home" bash "$ADD_COMPLETION_SH" printf < "$completion_input" 2>&1)" \
+        || fail "the import must succeed (output: ${output})"
+    [[ "${completion_home}/.shellinclude/owner.sh" -ef "${completion_dotfiles}/common/ownerpkg/.shellinclude/owner.sh" ]] \
+        || fail "the importer must keep the existing entry reachable"
+    [[ "${completion_home}/.shellinclude/completions_printf.sh" -ef "$completion_source" ]] || fail "the completion must be linked"
+}
+
+# A real Stow call that fails in a part whose check passed: that part may be
+# partly changed, the later parts are only checked, and the summary says so.
+test_execstow_summary_after_a_failed_stow_call() {
+    local mode
+
+    for mode in dry-run real; do
+        conflict_fixture
+        package_file "${cf_role}/rolepkg/.alpha" role
+        package_file "${cf_role}/rolepkg/locked/new" role
+        package_file "${cf_common}/basepkg/.later-blocked" base
+        package_file "${cf_common}/basepkg/.later-free" base
+        printf 'mine\n' > "${cf_home}/.alpha"
+        mkdir "${cf_home}/locked"
+        ln -s "${cf_root}/elsewhere/later" "${cf_home}/.later-blocked"
+        chmod 555 "${cf_home}/locked"
+        conflict_run "$mode" restow
+        chmod 755 "${cf_home}/locked"
+
+        assert_contains "$cf_output" "existing target is not owned by stow: .later-blocked" "${mode}: the later part must still be checked"
+        [[ $cf_status -ne 0 ]] || fail "${mode}: the run must fail (output: ${cf_output})"
+        [[ ! -e "$cf_marker" ]] || fail "${mode}: post-stow hooks must not run"
+        [[ ! -e "${cf_home}/.later-free" && ! -L "${cf_home}/.later-free" ]] || fail "${mode}: the later part must not be applied"
+        if [[ "$mode" == real ]]; then
+            assert_contains "$cf_output" "Stow failed in ${cf_role} (exit " "the failed Stow call must be reported"
+            assert_contains "$cf_output" "that part may be partly changed" "the failed part must be called partly changed"
+            assert_contains "$cf_output" "execstow stopped: 1 conflict(s) in 1 part(s) and a failed Stow call in 1 part(s), which may be partly changed, listed above; 0 part(s) were completed before the first problem, and the parts after it were only checked." "the summary must separate conflicts from the failed call"
+            assert_not_contains "$cf_output" "nothing was changed" "the summary must not claim that nothing changed"
+            [[ "$(<"${cf_home}/.alpha.orig")" == mine ]] || fail "precondition: the failed part had backed up its file"
+        else
+            assert_stopped_with_conflicts 1 1 0 "$mode"
+            [[ "$(<"${cf_home}/.alpha")" == mine && ! -e "${cf_home}/.alpha.orig" ]] || fail "dry-run must change nothing"
+        fi
+    done
+}
+
+# A selected part that is a symlink to a directory is checked like any other.
+test_execstow_checks_symlinked_parts() {
+    local mode
+
+    for mode in dry-run real; do
+        conflict_fixture
+        package_file "${cf_repo}/realrole/rolepkg/.role-blocked" role
+        mkdir -p "${cf_repo}/parts"
+        ln -s ../realrole "${cf_repo}/parts/role"
+        package_file "${cf_common}/basepkg/.common-blocked" base
+        ln -s "${cf_root}/elsewhere/role" "${cf_home}/.role-blocked"
+        ln -s "${cf_root}/elsewhere/common" "${cf_home}/.common-blocked"
+
+        conflict_run "$mode" restow
+        assert_contains "$cf_output" "existing target is not owned by stow: .role-blocked" "${mode}: the symlinked part must be checked"
+        assert_contains "$cf_output" "existing target is not owned by stow: .common-blocked" "${mode}: the other part must be checked"
+        assert_stopped_with_conflicts 2 2 0 "$mode"
+        [[ "$(readlink "${cf_home}/.role-blocked")" == "${cf_root}/elsewhere/role" ]] || fail "${mode}: the role blocker must stay"
+        [[ "$(readlink "${cf_home}/.common-blocked")" == "${cf_root}/elsewhere/common" ]] || fail "${mode}: the common blocker must stay"
+    done
+}
+
+# A part whose packages cannot be listed stops the run instead of counting as
+# empty.
+test_execstow_stops_when_a_part_cannot_be_listed() {
+    local mode
+
+    for mode in dry-run real; do
+        conflict_fixture
+        package_file "${cf_role}/rolepkg/.role-free" role
+        package_file "${cf_common}/basepkg/.base-free" base
+        chmod 311 "$cf_common"
+        conflict_run "$mode" restow
+        chmod 755 "$cf_common"
+        [[ $cf_status -ne 0 ]] || fail "${mode}: an unlistable part must fail the run (output: ${cf_output})"
+        assert_contains "$cf_output" "Stopped before Stow in ${cf_common}: its packages could not be listed." "${mode}: the listing failure must be reported"
+        [[ ! -e "$cf_marker" ]] || fail "${mode}: post-stow hooks must not run"
+    done
 }
 
 # Fold fixtures for the target preparation walk (bin/stow_prepare.pl), run
@@ -3147,6 +4141,26 @@ test_completion_import_refuses_external_directory_symlink
 test_completion_import_refuses_regular_file_conflict
 test_completion_import_stops_before_stow_on_inspection_failure
 test_restow_stops_before_stow_on_inspection_failure
+test_restow_cleans_up_temp_files_when_stow_fails
+test_restow_cleans_up_first_snapshot_when_second_allocation_fails
+test_restow_cleans_up_temp_files_on_sigterm
+test_non_zero_exit_omits_err_trap_trace
+test_execstow_reports_conflicts_of_all_parts_in_one_run
+test_execstow_stops_at_a_conflict_with_an_earlier_part
+test_restow_reports_blockers_next_to_pending_backup_and_unfold
+test_restow_check_follows_nested_unfolds
+test_execstow_honors_stowrc_ignore_patterns
+test_execstow_maps_dotfiles_like_stow
+test_restow_honors_ignore_file_installed_by_an_earlier_part
+test_restow_reports_backup_name_collisions
+test_restow_after_an_earlier_part_replaced_its_fold
+test_execstow_checks_symlinked_parts
+test_execstow_stops_when_a_part_cannot_be_listed
+test_restow_reports_settings_files_the_preparation_would_move
+test_execstow_preserves_settings_symlink_chains
+test_restow_unfolds_one_nested_fold_for_two_packages
+test_unfold_keeps_fold_entries_the_incoming_part_ignores
+test_execstow_summary_after_a_failed_stow_call
 test_prepare_never_walks_through_refused_ancestor
 test_execstow_creates_and_backs_up_only_below_real_directories
 test_prepare_skips_paths_stow_ignores

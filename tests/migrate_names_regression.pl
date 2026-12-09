@@ -302,6 +302,7 @@ case_test 'migrate-names migrates an applied stack installation end-to-end' => s
     ok($applied && $applied->{generation}, 'legacy stack generation applied') or diag($@);
     like(readlink("$f->{home}/.setting"), qr{\.local/state/dotfiletracker/stow/}, 'old link points into dotfiletracker state');
     like(readlink("$f->{home}/.local/bin/tool"), qr{\.local/state/dotfiletracker/stow/}, 'nested old link points into dotfiletracker state');
+    make_path(dirname($f->{new_config}));
 
     # Dry-run previews stack link teardown and reapply without changing anything.
     my ($dry_ok, $dry_out, $dry_err) = envmaker($f, '--dry-run', 'migrate-names');
@@ -333,6 +334,77 @@ case_test 'migrate-names migrates an applied stack installation end-to-end' => s
     my ($restow_ok, $restow_out, $restow_err) = envmaker($f, 'execstow', 'restow');
     ok($restow_ok && JSON::PP->new->utf8->decode($restow_out)->{noop}, 'subsequent restow is a clean no-op')
         or diag($restow_err, $restow_out);
+};
+
+case_test 'migrate-names preflight refuses unsafe config destinations and unavailable Stow' => sub {
+    for my $kind (qw(directory-symlink dangling-symlink file unwritable unsearchable unwritable-parent missing-stow version-mismatch)) {
+        my $f = fixture();
+        my $target = "$f->{home}/.setting";
+        my $receipt = "$f->{old_state}/applied.json";
+        my $config_dir = dirname($f->{new_config});
+        my $redirect = "$f->{base}/redirect";
+        my ($permission_dir, $error_pattern);
+        my $config = "source.generic=$f->{generic}\nsource.personal=$f->{personal}\n";
+        write_file("$f->{generic}/common/pkg/.setting", "generic\n");
+        write_file($f->{old_config}, $config);
+        ok(apply_legacy_stack($f), "$kind: legacy stack applied") or die $@;
+        my $link_text = readlink($target);
+        defined $link_text or die "Missing legacy link $target: $!";
+        my $receipt_bytes = read_file($receipt);
+        my $owner_bytes = read_file($f->{old_owner});
+        my @lock = (lstat $f->{old_lock})[0, 1];
+
+        if ($kind eq 'directory-symlink' || $kind eq 'dangling-symlink') {
+            make_path($redirect) if $kind eq 'directory-symlink';
+            symlink $redirect, $config_dir or die "$config_dir: $!";
+            $error_pattern = qr/Unsafe new config directory.*\Q$config_dir\E/;
+        } elsif ($kind eq 'file') {
+            write_file($config_dir, "occupied\n");
+            $error_pattern = qr/Unsafe new config directory.*\Q$config_dir\E/;
+        } elsif ($kind eq 'missing-stow') {
+            $f->{env}{STOW_VERSION} = 'envmaker-test-unavailable-' . $$;
+            my $missing = "/opt/stow-$f->{env}{STOW_VERSION}/bin/stow";
+            !-e $missing && !-l $missing or die "Expected absent Stow path: $missing";
+            $error_pattern = qr/Stow executable not found: \Q$missing\E/;
+        } elsif ($kind eq 'version-mismatch') {
+            $error_pattern = qr/Stow module version mismatch/;
+        } else {
+            $permission_dir = $kind eq 'unwritable-parent' ? $f->{config_home} : $config_dir;
+            make_path($permission_dir);
+            chmod($kind eq 'unsearchable' ? 0600 : 0500, $permission_dir) or die "$permission_dir: $!";
+            if (-w $permission_dir && -x $permission_dir) {
+                chmod 0700, $permission_dir or die "$permission_dir: $!";
+                note("$kind: skipped because the test user can still write and search $permission_dir");
+                next;
+            }
+            $error_pattern = qr/\Q$config_dir\E/;
+        }
+
+        my (@statuses, @errors);
+        for my $preview (1, 0) {
+            my @command = $kind eq 'version-mismatch'
+                ? ($perl, "$repo/bin/migrate_names.pl", $stow_exec, 'synthetic-mismatch',
+                    '--preview', $preview, '--reapply-mode', 'stack')
+                : ('bash', "$repo/envmaker.sh", $preview ? '--dry-run' : '--yes', 'migrate-names');
+            my ($status, $out, $err) = run_status($f, @command);
+            push @statuses, $status;
+            push @errors, $err;
+            isnt($status, 0, "$kind: preview=$preview refuses");
+            like($err, $error_pattern, "$kind: preview=$preview reports the refusal");
+            unlike($out, qr/Migration plan|Removing .*legacy stack-managed/, "$kind: preview=$preview stops before planning or teardown");
+            is(readlink($target), $link_text, "$kind: exact legacy link text preserved");
+            is(read_file($f->{old_config}), $config, "$kind: legacy config bytes preserved");
+            is(read_file($receipt), $receipt_bytes, "$kind: applied receipt bytes preserved");
+            is(read_file($f->{old_owner}), $owner_bytes, "$kind: owner record bytes preserved");
+            is_deeply([(lstat $f->{old_lock})[0, 1]], \@lock, "$kind: legacy lock inode preserved");
+            ok(!-e $f->{new_lock} && !-e $f->{new_owner} && !-e $f->{new_state}, "$kind: no new metadata");
+        }
+        chmod 0700, $permission_dir or die "$permission_dir: $!" if defined $permission_dir;
+        is($statuses[1], $statuses[0], "$kind: same refusal status");
+        is($errors[1], $errors[0], "$kind: same refusal diagnostic");
+        ok(!-e "$redirect/config" && !-l "$redirect/config", "$kind: nothing written through the config directory symlink");
+        ok(!-e $f->{new_config} && !-l $f->{new_config}, "$kind: no new config written");
+    }
 };
 
 case_test 'migrate-names refuses pending journal and intent, while recover resolves them' => sub {

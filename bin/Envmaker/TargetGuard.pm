@@ -128,7 +128,12 @@ sub new {
         owner_path => "$home/" . ($legacy ? '.dotfiletracker-owner.json' : '.envmaker-owner.json'),
     }, $class;
     my $mode = $args{mode} || 'stack';
-    my $readonly = $mode eq 'legacy-preview' || $mode eq 'inspect';
+    my $migration = $mode eq 'migrate-names';
+    my $readonly = $mode eq 'legacy-preview' || $mode eq 'inspect' || ($migration && $args{preview});
+    if ($migration) {
+        $legacy && !$args{inherit} or fail('Name migration requires the legacy target lock');
+        -w $home && -x $home or fail("Legacy lock and ownership directory must be writable and searchable: $home");
+    }
     if ($args{inherit}) {
         my $fd = $ENV{DFT_GUARD_FD};
         defined $fd && $fd =~ /^\d+$/ or fail('Missing inherited target lock');
@@ -143,12 +148,19 @@ sub new {
             return $self;
         }
         my $flags = $readonly ? O_RDONLY : O_RDWR | O_CREAT;
+        if ($migration) {
+            # Opening an existing inode for write access tests the same lock
+            # prerequisite in both modes. Only apply may reserve a missing lock.
+            $flags = O_RDWR;
+            $flags |= O_CREAT | O_EXCL if !$readonly && !-e $self->{path} && !-l $self->{path};
+        }
         if (-e $self->{path} || -l $self->{path}) {
             my @named = lstat $self->{path};
             S_ISREG($named[2]) or fail('Target lock must be a regular file, not a symlink or special entry');
         }
         sysopen($self->{fh}, $self->{path}, $flags | O_NOFOLLOW | O_NONBLOCK, 0600)
             or fail("Cannot open target lock $self->{path}: $!");
+        $self->{created_lock} = 1 if $migration && ($flags & O_EXCL);
     }
     my @actual = stat $self->{fh};
     my @named = lstat $self->{path};
@@ -167,11 +179,12 @@ sub new {
     if ($self->{record}{target}) {
         $self->{record}{target} eq text($home) or fail('Target lock belongs to another home');
     }
-    $self->_ownership($mode);
+    $self->_ownership($migration ? 'inspect' : $mode);
     if (!$readonly && !$args{inherit}) {
         $self->{record}{target} = text($home);
-        $self->{record}{holder} = { pid => $$, started => time, mode => $mode };
-        $self->_save;
+        $self->{record}{holder} = { pid => $$, started => time, mode => ($migration ? 'stack' : $mode) };
+        # Migration publishes ownership only when it starts changing state.
+        $self->_save unless $migration;
     }
     return $self;
 }

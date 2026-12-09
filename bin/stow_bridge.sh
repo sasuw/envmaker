@@ -68,7 +68,8 @@ dft_overlay_command() {
 # repository, and optionally create missing directories ("stow") and back up
 # conflicting regular files. Stow's own library from the configured
 # /opt/stow-$STOW_VERSION installation decides which package paths are
-# visited, so ignored paths stay untouched. Returns non-zero on any inspection
+# visited, with the settings the Stow call run in STOW_DIR reads (~/.stowrc,
+# ./.stowrc, STOW_DIR), so ignored paths stay untouched. Returns non-zero on any inspection
 # or replacement failure; callers must not run Stow then. Counts go to REPORT
 # as folded=N and backups=N lines.
 # Usage: dft_prepare_legacy_stow REPO STOW_DIR TARGET PREVIEW CREATE_DIRS BACKUP REPORT PACKAGE...
@@ -88,4 +89,23 @@ dft_prepare_legacy_stow() {
     fi
     DFT_BOLD="${bold:-}" DFT_BOLDEND="${boldend:-}" \
         dft_stow_run "/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow" stow_prepare.pl "${args[@]}" -- "$@"
+}
+
+# Conflict check of one legacy execstow stow|restow call (bin/stow_prepare.pl
+# --check), run before that call changes anything: previews the call's
+# preparation and plans the call with Stow's own planner and the options the
+# real Stow call reads in STOW_DIR (~/.stowrc, ./.stowrc, STOW_DIR), without
+# changing anything. Prints every conflict in Stow's format to stderr and
+# writes conflicts=N to REPORT. Returns non-zero on any inspection failure;
+# callers must not run Stow then.
+# Usage: dft_check_legacy_stow REPO STOW_DIR TARGET COMMAND BACKUP REPORT PACKAGE...
+dft_check_legacy_stow() {
+    local repo="$1" stow_dir="$2" target="$3" command="$4" backup="$5" report="$6"
+    local args
+    shift 6
+    args=(--check "$command" --repo "$repo" --stow-dir "$stow_dir" --target "$target" --report "$report")
+    if [[ "$backup" == 1 ]]; then
+        args+=(--backup)
+    fi
+    dft_stow_run "/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow" stow_prepare.pl "${args[@]}" -- "$@"
 }

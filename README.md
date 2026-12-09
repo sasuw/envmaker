@@ -395,13 +395,23 @@ bash "$envmaker" --dry-run migrate-names
 bash "$envmaker" --yes migrate-names
 ```
 
-`migrate-names` locks the legacy lock exclusively, refuses an unfinished legacy
-operation (resolve it first with `recover inspect` and `recover resume` or
-`recover restore`), refuses conflicting old and new paths (including configs
-with different content), tears down links owned by the legacy stack generation,
-moves the config file, removes the legacy state directory, owner record, and
-lock, and reapplies under the `envmaker` names. An interrupted run can be rerun
-safely.
+Both modes check for unfinished legacy operations, conflicting paths or
+configurations, and a usable Stow executable and Perl interpreter. For an
+active stack, they also check the installed Stow module and version and the
+legacy link inventory. For a config move, both modes refuse symlinks and
+other non-directory entries at the `envmaker` config directory path. The
+destination directory or nearest existing parent must be writable and searchable.
+
+Resolve an unfinished operation with `recover inspect` and `recover resume`
+or `recover restore`. Apply holds the old lock exclusively while it checks
+the installation, removes the old stack links, moves the configuration, and
+removes the old state, owner record, and lock. It then reapplies under the
+`envmaker` names. An interrupted name migration is safe to rerun.
+
+Preview checks the current installation without simulating the Stow teardown
+or planning the final reapply. Apply rechecks the config destination before
+writing. Changes after preview, filesystem errors during the migration, and
+conflicts during reapply can still stop the run.
 
 If that final reapply fails, the name migration itself has already finished
 (in stack mode, the old links are already removed), so rerunning

@@ -1354,4 +1354,86 @@ case_test 'target lock contention, process identity and a removed-guard negative
     }
 };
 
+# One run reports every independent conflict before any change.
+case_test 'one stack restow reports every target conflict and a blocked ancestor once' => sub {
+    for my $preview (0, 1) {
+        my $mode = $preview ? 'dry-run' : 'apply';
+        my $f = fixture();
+        write_file("$f->{generic}/common/pkg/$_", 'source') for qw(.alpha .beta .gamma/one .gamma/two .gamma/deep/three .free);
+        write_file("$f->{generic}/hooks/post-stow.d/10-probe", "#!/bin/sh\ntouch \"$f->{base}/hook-ran\"\n");
+        chmod 0755, "$f->{generic}/hooks/post-stow.d/10-probe" or die $!;
+        write_file("$f->{home}/.alpha", 'human');
+        symlink "$f->{base}/unrelated", "$f->{home}/.beta" or die $!;
+        make_path("$f->{base}/external");
+        symlink "$f->{base}/external", "$f->{home}/.gamma" or die $!;
+        my ($ok, undef, $err) = run($f, 'bash', "$repo/envmaker.sh", '--yes', ($preview ? '--dry-run' : ()), 'execstow', 'restow');
+        ok(!$ok, "$mode fails on conflicts");
+        like($err, qr/^envmaker: Target conflict; preserving replacement: \Q$f->{home}\E\/\.alpha$/m, "$mode reports the replaced file");
+        like($err, qr/^envmaker: Target conflict; preserving replacement: \Q$f->{home}\E\/\.beta$/m, "$mode reports the unrelated link in the same run");
+        my @ancestor = $err =~ /^envmaker: Target ancestor is not a real directory: \Q$f->{home}\E\/\.gamma$/mg;
+        is(scalar @ancestor, 1, "$mode reports the shared blocked ancestor once") or diag($err);
+        unlike($err, qr/\.gamma\//, "$mode skips every target below the blocked ancestor");
+        is(read_file("$f->{home}/.alpha"), 'human', "$mode preserves the replaced file");
+        is(readlink("$f->{home}/.beta"), "$f->{base}/unrelated", "$mode preserves the unrelated link");
+        is(readlink("$f->{home}/.gamma"), "$f->{base}/external", "$mode preserves the blocked ancestor");
+        opendir my $dh, "$f->{base}/external" or die $!;
+        is_deeply([grep { !/^\.\.?$/ } readdir $dh], [], "$mode links nothing through the blocked ancestor");
+        closedir $dh;
+        ok(!-e "$f->{home}/.free" && !-l "$f->{home}/.free", "$mode links no other target");
+        ok(!-e "$f->{base}/hook-ran", "$mode runs no post-stow hook");
+        ok(!(receipt($f) && receipt($f)->{generation}), "$mode publishes no generation");
+    }
+};
+
+case_test 'a failed ancestor inspection stops the shared target check at once' => sub {
+    my $f = fixture();
+    make_path("$f->{home}/.gamma");
+    write_file("$f->{home}/.zeta", 'human');
+    # Only this child process sees the injected EIO, for lstat of .gamma.
+    my $probe = <<'PERL';
+use strict;
+use warnings;
+use Errno qw(EIO);
+BEGIN {
+    *CORE::GLOBAL::lstat = sub (_) {
+        my ($path) = @_;
+        if (defined $path && $path =~ m{/\.gamma\z}) { $! = EIO; return (); }
+        return CORE::lstat($path);
+    };
+}
+use Envmaker::OverlayState;
+local $SIG{__WARN__} = sub { print STDERR "warning: $_[0]"; };
+my $state = bless { home => $ENV{HOME}, state => "$ENV{HOME}/.local/state/envmaker" }, 'Envmaker::OverlayState';
+my $plan = { targets => [{ target => '.gamma/child' }, { target => '.zeta' }], sources => [] };
+$state->_check_targets({}, {}, { targets => [], sources => [] }, $plan, 0);
+PERL
+    my ($ok, undef, $err) = run($f, $perl, "-I$repo/bin", '-e', $probe);
+    ok(!$ok, 'the check fails');
+    like($err, qr/^envmaker: Cannot inspect target ancestor \Q$f->{home}\E\/\.gamma: Input\/output error$/m,
+        'the inspection error is reported as such');
+    unlike($err, qr/not a real directory|Target conflict|\.zeta|warning:/,
+        'no conflict is collected after the failed inspection, and no warning is printed');
+};
+
+case_test 'one stack deletion reports every replaced managed link' => sub {
+    for my $preview (0, 1) {
+        my $mode = $preview ? 'dry-run delete' : 'delete';
+        my $f = fixture();
+        write_file("$f->{generic}/common/pkg/$_", 'source') for qw(.alpha .beta .kept);
+        my $applied = apply_ok($f) or next;
+        for my $name (qw(.alpha .beta)) {
+            unlink "$f->{home}/$name" or die $!;
+            write_file("$f->{home}/$name", "human $name");
+        }
+        my ($ok, undef, $err) = run($f, 'bash', "$repo/envmaker.sh", '--yes', ($preview ? '--dry-run' : ()), 'execstow', 'delete');
+        ok(!$ok, "$mode fails on replaced links");
+        for my $name (qw(.alpha .beta)) {
+            like($err, qr/^envmaker: Target conflict; preserving replacement: \Q$f->{home}\E\/\Q$name\E$/m, "$mode reports $name");
+            is(read_file("$f->{home}/$name"), "human $name", "$mode preserves $name");
+        }
+        ok(-l "$f->{home}/.kept", "$mode keeps the still-managed link");
+        is(receipt($f)->{generation}, $applied->{generation}, "$mode keeps the applied generation");
+    }
+};
+
 done_testing();

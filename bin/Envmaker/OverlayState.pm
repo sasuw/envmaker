@@ -219,8 +219,11 @@ sub _same_parent {
     $rebind->{matched}{$path} = 1;
     return 1;
 }
+# Inspects the existing ancestors of TARGET and returns their identities. An
+# ancestor that is not a real directory fails, unless BLOCKED (a scalar
+# reference) is given: then its path is stored there and the walk stops.
 sub _parents {
-    my ($self, $target, $expected) = @_;
+    my ($self, $target, $expected, $blocked) = @_;
     my %found;
     my $relative = '';
     my @parts = split m{/}, $target;
@@ -235,8 +238,14 @@ sub _parents {
         if ($legacy && $legacy->{folded} && -l $path && readlink($path) eq b($legacy->{text})) {
             last;
         }
+        # A failed inspection is never a conflict: it stops here, collector or not.
         my @stat = lstat $path;
-        @stat && S_ISDIR($stat[2]) or fail("Target ancestor is not a real directory: $path");
+        @stat or fail("Cannot inspect target ancestor $path: $!");
+        if (!S_ISDIR($stat[2])) {
+            $blocked or fail("Target ancestor is not a real directory: $path");
+            $$blocked = $path;
+            last;
+        }
         if ($expected && exists $expected->{u($relative)}) {
             $self->_same_parent($relative, $expected->{u($relative)}, @stat[0, 1])
                 or fail("Managed target ancestor was replaced: $path");
@@ -308,10 +317,20 @@ sub _check_targets {
     my $old_identities = _recorded_parents($old, 'ancestors');
     my %expected = (map({ $_ => $old_identities->{$_} } grep { $old_parents->{$_} } keys %$old_identities),
         %{_recorded_parents($self->{pending} || {}, 'parents_before')});
+    # Replacement targets and blocked ancestors are collected and reported
+    # together: each blocked path once, and nothing below
+    # it, since every target there waits for that one path. Every other check
+    # still fails at once, and so does any inspection error.
+    my (@conflicts, %blocked);
+    my $below_blocked = sub {
+        my ($path) = @_;
+        for (my $parent = dirname($path); within($parent, $self->{home}) && $parent ne $self->{home}; $parent = dirname($parent)) {
+            return 1 if $blocked{$parent};
+        }
+        return 0;
+    };
     for my $name (sort keys %{{ %old_entries, %new_entries }}) {
         my $target = normalized($name);
-        my $found = $self->_parents($target, \%expected);
-        @parents{keys %$found} = values %$found;
         my $path = "$self->{home}/$target";
         $target !~ /^\.(?:envmaker|dotfiletracker)-/ or fail('Target uses reserved lock/ownership namespace');
         my @protected = ($self->{state}, "$self->{home}/.envmaker-lock", "$self->{home}/.envmaker-owner.json",
@@ -322,6 +341,15 @@ sub _check_targets {
         for my $protected (@protected) {
             (within($path, $protected) || within($protected, $path)) and fail("Target overlaps a source/control path: $path");
         }
+        next if $below_blocked->($path);
+        my $ancestor;
+        my $found = $self->_parents($target, \%expected, \$ancestor);
+        @parents{keys %$found} = values %$found;
+        if (defined $ancestor) {
+            $blocked{$ancestor} = 1;
+            push @conflicts, "Target ancestor is not a real directory: $ancestor";
+            next;
+        }
         next unless exists_entry($path);
         if ($self->{migration}) {
             my $legacy = $self->{migration}{links}{$name};
@@ -331,8 +359,12 @@ sub _check_targets {
         }
         my $owned_old = $old_entries{$name} && $old->{generation} && -l $path && readlink($path) eq $self->_home_text($old, $target);
         my $owned_new = $recovery && $new_entries{$name} && $new->{generation} && -l $path && readlink($path) eq $self->_home_text($new, $target);
-        ($owned_old || $owned_new) or fail("Target conflict; preserving replacement: $path");
+        next if $owned_old || $owned_new;
+        $blocked{$path} = 1;
+        push @conflicts, "Target conflict; preserving replacement: $path";
     }
+    # One line per conflict, each with the usual "envmaker: " prefix.
+    fail(join "\nenvmaker: ", @conflicts) if @conflicts;
     return \%parents;
 }
 sub _validate_sources {

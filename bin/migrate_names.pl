@@ -2,6 +2,7 @@
 use strict;
 use warnings;
 use Cwd qw(abs_path);
+use Errno qw(ENOENT);
 use Fcntl qw(:mode);
 use File::Basename qw(dirname);
 use File::Path qw(make_path remove_tree);
@@ -73,121 +74,135 @@ if (-l $old_state_raw || (-e $old_state_raw && !-d $old_state_raw)) {
     fail("Unsafe legacy state path (expected a real directory): $old_state_raw");
 }
 
-my $created_old_lock = (!$preview && !-e $old_lock && !-l $old_lock && !-e $old_owner && !-l $old_owner) ? 1 : 0;
-
 # Step 1: acquire the legacy target lock exclusively (shared in preview).
 my $guard = Envmaker::TargetGuard->new(
-    mode => ($preview ? 'inspect' : 'stack'),
+    mode => 'migrate-names',
     legacy_names => 1,
+    preview => $preview,
 );
 
-my $preflight_fail = sub {
-    my ($message) = @_;
-    if ($created_old_lock && $guard->{fh}) {
-        eval { $guard->remove_for_migration; };
-    }
-    fail($message);
-};
-
 my $old_state = $guard->{state};
+my $new_config_dir = dirname($new_config);
 
-# Step 2: refuse any unfinished legacy operation and direct to recover.
-if ($guard->{record}{intent} || -e "$old_state/pending.json" || -l "$old_state/pending.json") {
-    $preflight_fail->(
-        "Unfinished legacy operation in $old_state; run envmaker.sh recover inspect, then recover resume or recover restore before migrate-names"
-    );
+sub entry_stat {
+    my ($path) = @_;
+    my @stat = lstat $path;
+    @stat || $! == ENOENT or fail("Cannot inspect $path: $!");
+    return @stat;
 }
 
-# Step 3: refuse conflicting new paths, including configs with different content.
-if (-e $new_lock || -l $new_lock) {
-    $preflight_fail->("Conflicting new lock exists: $new_lock");
+sub check_config_directory {
+    my @entry = entry_stat($new_config_dir);
+    !@entry || S_ISDIR($entry[2])
+        or fail("Unsafe new config directory (expected a real directory): $new_config_dir");
 }
-if (-e $new_owner || -l $new_owner) {
-    $preflight_fail->("Conflicting new ownership record exists: $new_owner");
+
+sub check_config_move_destination {
+    check_config_directory();
+    my @destination = entry_stat($new_config);
+    !@destination or fail("Conflicting new configuration file exists: $new_config");
+    my $parent = $new_config_dir;
+    while (!entry_stat($parent)) {
+        my $ancestor = dirname($parent);
+        $ancestor ne $parent or fail("Cannot resolve a parent directory for $new_config");
+        $parent = $ancestor;
+    }
+    -d $parent && -w $parent && -x $parent
+        or fail("Cannot install $new_config: destination directory or nearest existing parent is not a writable, searchable directory: $parent");
 }
-if (-e $new_state_raw || -l $new_state_raw) {
-    $preflight_fail->("Conflicting new state path exists: $new_state_raw");
+
+sub check_legacy_state_removal {
+    return unless -e $old_state_raw || -l $old_state_raw;
+    !-l $old_state_raw && -d $old_state_raw
+        or fail("Unsafe legacy state path before removal: $old_state_raw");
+    my $canonical_old = abs_path($old_state_raw);
+    defined $canonical_old && $canonical_old eq $old_state
+        or fail("Legacy state path changed before removal: $old_state_raw");
+    my @st = stat $canonical_old;
+    @st && $st[4] == $< && $canonical_old ne '/' && $canonical_old ne $home
+        or fail("Refusing to remove legacy state path $canonical_old");
+    return $canonical_old;
 }
 
 sub read_regular_bytes {
     my ($file, $label) = @_;
-    !-l $file && -f $file or $preflight_fail->("Unsafe $label path (must be a regular file): $file");
-    open my $fh, '<', $file or $preflight_fail->("Cannot read $label $file: $!");
+    !-l $file && -f $file or fail("Unsafe $label path (must be a regular file): $file");
+    open my $fh, '<', $file or fail("Cannot read $label $file: $!");
     binmode $fh;
     my $bytes = do { local $/; <$fh> };
-    close $fh or $preflight_fail->("Cannot close $label $file: $!");
+    close $fh or fail("Cannot close $label $file: $!");
     my @st = stat $file;
-    @st or $preflight_fail->("Cannot stat $label $file: $!");
+    @st or fail("Cannot stat $label $file: $!");
     return ($bytes, S_IMODE($st[2]));
 }
 
-my $config_action = 'none';
-my ($old_config_bytes, $old_config_mode);
-if (-e $old_config || -l $old_config) {
-    ($old_config_bytes, $old_config_mode) = read_regular_bytes($old_config, 'legacy config');
-    if (-e $new_config || -l $new_config) {
-        my ($new_config_bytes) = read_regular_bytes($new_config, 'new config');
-        if ($old_config_bytes ne $new_config_bytes) {
-            $preflight_fail->("Conflicting configuration files: $old_config and $new_config have different content");
-        }
-        $config_action = 'remove_duplicate_old';
-    } else {
-        $config_action = 'move';
+# Steps 2 and 3: inspect the same inputs under either lock before publishing
+# ownership or starting the legacy stack teardown.
+sub preflight {
+    if ($guard->{record}{intent} || -e "$old_state/pending.json" || -l "$old_state/pending.json") {
+        fail("Unfinished legacy operation in $old_state; run envmaker.sh recover inspect, then recover resume or recover restore before migrate-names");
     }
-}
+    if (-e $new_lock || -l $new_lock) {
+        fail("Conflicting new lock exists: $new_lock");
+    }
+    if (-e $new_owner || -l $new_owner) {
+        fail("Conflicting new ownership record exists: $new_owner");
+    }
+    if (-e $new_state_raw || -l $new_state_raw) {
+        fail("Conflicting new state path exists: $new_state_raw");
+    }
+    check_legacy_state_removal();
 
-if (length $opt{'config-error'}) {
-    $preflight_fail->($opt{'config-error'});
-}
-
-my $applied = -d $old_state ? Envmaker::TargetGuard::read_json("$old_state/applied.json") : undef;
-my $has_active_stack = ($applied && $applied->{generation}) ? 1 : 0;
-if ($has_active_stack && $reapply_mode eq 'none') {
-    $preflight_fail->(
-        'Active legacy stack generation requires configuration or --source/--dotfiles-dir to reapply after migration'
-    );
-}
-
-# Validate old stack inventory before mutating anything (and for dry-run preview).
-my $overlay;
-my $delete_preview;
-if ($has_active_stack) {
-    my $runtime = $preview ? undef : load_stow($stow_exec, $stow_version);
-    $overlay = Envmaker::OverlayState->new(
-        mode => ($preview ? 'inspect' : 'stack'),
-        runtime => $runtime,
-        guard => $guard,
-        legacy_names => 1,
-    );
-    if ($preview) {
-        $delete_preview = eval { $overlay->preview_delete };
-        if ($@) {
-            my $err = $@;
-            chomp $err;
-            $err =~ s/^envmaker:\s*//;
-            $preflight_fail->($err);
+    my %plan = (config_action => 'none');
+    if (-e $old_config || -l $old_config) {
+        @plan{qw(config_bytes config_mode)} = read_regular_bytes($old_config, 'legacy config');
+        check_config_directory();
+        if (entry_stat($new_config)) {
+            my ($new_config_bytes) = read_regular_bytes($new_config, 'new config');
+            $plan{config_bytes} eq $new_config_bytes
+                or fail("Conflicting configuration files: $old_config and $new_config have different content");
+            $plan{config_action} = 'remove_duplicate_old';
+        } else {
+            check_config_move_destination();
+            $plan{config_action} = 'move';
         }
-    } else {
-        my $inspect_overlay = Envmaker::OverlayState->new(
+        my $old_config_dir = dirname($old_config);
+        -w $old_config_dir && -x $old_config_dir
+            or fail("Cannot remove $old_config: legacy config directory must be writable and searchable: $old_config_dir");
+    }
+
+    fail($opt{'config-error'}) if length $opt{'config-error'};
+
+    my $applied = -d $old_state ? Envmaker::TargetGuard::read_json("$old_state/applied.json") : undef;
+    if ($applied && $applied->{generation}) {
+        $reapply_mode ne 'none'
+            or fail('Active legacy stack generation requires configuration or --source/--dotfiles-dir to reapply after migration');
+        $plan{runtime} = load_stow($stow_exec, $stow_version);
+        my $overlay = Envmaker::OverlayState->new(
             mode => 'inspect',
             guard => $guard,
             legacy_names => 1,
         );
-        $delete_preview = eval { $inspect_overlay->preview_delete };
-        if ($@) {
-            my $err = $@;
-            chomp $err;
-            $err =~ s/^envmaker:\s*//;
-            $preflight_fail->($err);
-        }
+        $plan{delete_preview} = $overlay->preview_delete;
     }
+    return \%plan;
 }
 
+my $plan = eval { preflight() };
+if (!$plan) {
+    my $error = $@;
+    if ($guard->{created_lock} && !-e $old_owner && !-l $old_owner) {
+        eval { $guard->remove_for_migration; };
+    }
+    local $! = 0;
+    die $error;
+}
+my ($config_action, $delete_preview) = @{$plan}{qw(config_action delete_preview)};
 my $will_reapply = ($reapply_mode eq 'stack' || $reapply_mode eq 'legacy') ? 1 : 0;
 
 if ($preview) {
     print "Migration plan (dry-run; no changes made):\n";
-    if ($has_active_stack) {
+    if ($delete_preview) {
         my $count = scalar @{$delete_preview->{targets}};
         print "  - Would remove $count stack-managed link(s) from $old_state (generation $delete_preview->{generation}).\n";
     } else {
@@ -221,26 +236,31 @@ if ($preview) {
 }
 
 # Step 4: remove links owned by the old stack generation (legacy links point directly into the dotfiles repo).
-if ($has_active_stack) {
+if ($delete_preview) {
     my $count = scalar @{$delete_preview->{targets}};
-    print "Removing $count legacy stack-managed link(s) from $old_state (generation $applied->{generation})...\n";
+    print "Removing $count legacy stack-managed link(s) from $old_state (generation $delete_preview->{generation})...\n";
+    my $overlay = Envmaker::OverlayState->new(
+        mode => 'stack',
+        runtime => $plan->{runtime},
+        guard => $guard,
+        legacy_names => 1,
+    );
     $overlay->delete_applied(1);
 }
 
 # Step 5a: move config file (or remove identical duplicate).
 if ($config_action eq 'move') {
-    my $new_config_dir = dirname($new_config);
+    check_config_move_destination();
     if (!-d $new_config_dir) {
         make_path($new_config_dir);
+        check_config_move_destination();
     }
-    -d $new_config_dir && !-l $new_config_dir
-        or fail("Unsafe new config directory: $new_config_dir");
     my ($tfh, $tmp_config) = tempfile('.config.XXXXXX', DIR => $new_config_dir, UNLINK => 0);
     binmode $tfh;
-    print {$tfh} $old_config_bytes or fail("Cannot write $tmp_config: $!");
+    print {$tfh} $plan->{config_bytes} or fail("Cannot write $tmp_config: $!");
     $tfh->flush && $tfh->sync or fail("Cannot sync $tmp_config: $!");
     close $tfh or fail("Cannot close $tmp_config: $!");
-    chmod $old_config_mode, $tmp_config or fail("Cannot set mode on $tmp_config: $!");
+    chmod $plan->{config_mode}, $tmp_config or fail("Cannot set mode on $tmp_config: $!");
     rename $tmp_config, $new_config or fail("Cannot install $new_config: $!");
     unlink $old_config or fail("Cannot remove legacy config $old_config: $!");
     rmdir dirname($old_config);
@@ -256,15 +276,7 @@ if ($config_action eq 'move') {
 $guard->clear_owner_state;
 
 # Step 5c: remove old state directory.
-if (-e $old_state_raw || -l $old_state_raw) {
-    !-l $old_state_raw && -d $old_state_raw
-        or fail("Unsafe legacy state path before removal: $old_state_raw");
-    my $canonical_old = abs_path($old_state_raw);
-    defined $canonical_old && $canonical_old eq $old_state
-        or fail("Legacy state path changed before removal: $old_state_raw");
-    my @st = stat $canonical_old;
-    @st && $st[4] == $< && $canonical_old ne '/' && $canonical_old ne $home
-        or fail("Refusing to remove legacy state path $canonical_old");
+if (defined(my $canonical_old = check_legacy_state_removal())) {
     remove_tree($canonical_old, { safe => 1, error => \my $err });
     if (@$err) {
         my $detail = join('; ', map { my ($p, $m) = %$_; "$p: $m" } @$err);
