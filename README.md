@@ -52,6 +52,7 @@ You also need:
 
 - Bash, Git and standard Unix tools such as `find`, `awk`, `sed`, `xargs`,
   `readlink` and `mktemp`. Hostname and OS discovery use `sort -z`.
+- Git 2.34.1 or newer when a source is a Git worktree.
 - Perl 5.16 or newer with its core modules, including `JSON::PP` and
   `Unicode::Normalize`. Some distributions package core modules separately.
 - GNU Stow 2.4.1 installed at `/opt/stow-2.4.1/bin/stow`, with its Perl modules.
