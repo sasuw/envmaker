@@ -77,6 +77,130 @@ assert_tmpdir_only_sentinel() {
     fi
 }
 
+assert_cli_json() {
+    python3 -I -c '
+import json
+import sys
+
+result = json.load(sys.stdin)
+expected = json.loads(sys.argv[1])
+actual = {key: result[key] for key in expected}
+if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
+    raise SystemExit(f"expected {expected!r}, got {actual!r}")
+' "$2" <<< "$1"
+}
+
+test_legacy_cli_output_formats() (
+    local case_dir output target subcommand help
+    case_dir=$(mktemp -d "$TMPDIR/case.XXXXXX")
+    # shellcheck disable=SC2030 # Keep each CLI fixture's environment local.
+    export HOME="$case_dir/home" XDG_CONFIG_HOME="$case_dir/config" XDG_STATE_HOME="$case_dir/state"
+    local repo="$case_dir/source"
+    local cli=(bash "$ENVMAKER_SH")
+    local legacy=("--dotfiles-dir" "$repo")
+    mkdir -p "$HOME" "$repo/parts" "$repo/common/pkg" "$repo/hooks/post-stow.d"
+    printf 'source\n' > "$repo/common/pkg/.setting"
+    printf '%s\n' '#!/bin/sh' 'printf "hook wrote to stdout\n"' > "$repo/hooks/post-stow.d/10-print"
+    chmod +x "$repo/hooks/post-stow.d/10-print"
+
+    output=$("${cli[@]}" --json --help)
+    assert_contains "$output" 'Usage:' 'global help remains text with --json'
+    for subcommand in init migrate-names; do
+        help=$("${cli[@]}" "$subcommand" --help)
+        assert_contains "${help%%$'\n'*}" '[--json]' "$subcommand help advertises --json"
+        if "${cli[@]}" --json "$subcommand" unexpected extra >"$case_dir/stdout" 2>"$case_dir/stderr"; then
+            fail "$subcommand accepted extra arguments"
+        fi
+        [[ ! -s "$case_dir/stdout" ]] || fail "$subcommand usage error must leave stdout empty"
+        assert_contains "$(<"$case_dir/stderr")" "${help%%$'\n'*}" "$subcommand error usage matches help"
+    done
+    output=$("${cli[@]}" --json --dry-run init "$case_dir/new repo" 2>"$case_dir/stderr")
+    assert_cli_json "$output" '{"command":"init","dry_run":true}'
+    [[ ! -e "$case_dir/new repo" ]] || fail 'init preview created the destination'
+    output=$("${cli[@]}" init "$case_dir/new repo")
+    assert_contains "$output" 'Initialized dotfiles repository' 'init defaults to text'
+    output=$("${cli[@]}" --json init "$case_dir/other repo")
+    assert_cli_json "$output" '{"command":"init","dry_run":false}'
+    [[ -d "$case_dir/other repo/.git" ]] || fail 'JSON init did not initialize a Git repository'
+    output=$("${cli[@]}" --json migrate-names)
+    assert_cli_json "$output" '{"command":"migrate-names","noop":true,"migrated":false,"reapply":false}'
+
+    output=$("${cli[@]}" "${legacy[@]}" listdirs)
+    assert_contains "$output" "$repo/common" 'legacy listdirs presents selected directories'
+    output=$("${cli[@]}" "${legacy[@]}" --json --debug listdirs 2>"$case_dir/stderr")
+    assert_cli_json "$output" "{\"mode\":\"legacy\",\"directories\":[{\"path\":\"$repo/common\",\"source_id\":null,\"exists\":true}]}"
+    assert_contains "$(<"$case_dir/stderr")" 'Debug mode on' 'debug output goes to stderr'
+    output=$("${cli[@]}" "${legacy[@]}" ls)
+    assert_contains "$output" 'No links managed' 'empty legacy ls explains the result'
+    output=$("${cli[@]}" "${legacy[@]}" --json ls)
+    assert_cli_json "$output" '{"paths":[],"count":0}'
+    output=$("${cli[@]}" "${legacy[@]}" --json --yes --verbose --dry-run execstow stow 2>"$case_dir/stderr")
+    assert_cli_json "$output" '{"action":"stow","dry_run":true,"file_count":1,"changed_count":null}'
+    [[ ! -L "$HOME/.setting" ]] || fail 'legacy stow preview applied a link'
+    output=$("${cli[@]}" "${legacy[@]}" --json --yes --debug execstow stow 2>"$case_dir/stderr")
+    assert_cli_json "$output" '{"action":"stow","dry_run":false,"file_count":1,"changed_count":1}'
+    assert_contains "$(<"$case_dir/stderr")" 'hook wrote to stdout' 'legacy hook output goes to stderr'
+
+    target="$HOME/.setting"
+    output=$("${cli[@]}" "${legacy[@]}" --json ls)
+    assert_cli_json "$output" "{\"paths\":[\"$target\"],\"count\":1}"
+    output=$("${cli[@]}" "${legacy[@]}" --json --yes --dry-run del 2>"$case_dir/stderr")
+    assert_cli_json "$output" "{\"paths\":[\"$target\"],\"dry_run\":true,\"removed_count\":0}"
+    [[ -L "$target" ]] || fail 'legacy delete preview removed a link'
+
+    # Keep only stdin and diagnostics on the PTY, with the result in its own file.
+    # shellcheck disable=SC2016 # The fixture Bash process expands these values.
+    printf '%s\n' 'exec "$@" > "$CLI_TEST_STDOUT"' > "$case_dir/redirect"
+    output=$(CLI_TEST_STDOUT="$case_dir/stdout" ASSUME_YES=0 \
+        python3 -I "$REPO_ROOT/tests/pty_confirm.py" 'Do you wish to continue?' - y -- \
+        bash "$case_dir/redirect" "${cli[@]}" "${legacy[@]}" --json del)
+    assert_contains "$output" 'Continuing...' 'legacy JSON confirmation writes diagnostics to the terminal'
+    assert_contains "$output" "$target" 'legacy confirmation shows the link to be removed'
+    assert_cli_json "$(<"$case_dir/stdout")" "{\"paths\":[\"$target\"],\"dry_run\":false,\"removed_count\":1}"
+    [[ ! -L "$target" ]] || fail 'confirmed legacy deletion left the link in place'
+)
+
+test_stack_cli_output_formats() (
+    local case_dir output target
+    case_dir=$(mktemp -d "$TMPDIR/case.XXXXXX")
+    # shellcheck disable=SC2031 # This fixture sets its own environment.
+    export HOME="$case_dir/home" XDG_CONFIG_HOME="$case_dir/config" XDG_STATE_HOME="$case_dir/state"
+    local source="$case_dir/source"
+    local cli=(bash "$ENVMAKER_SH")
+    mkdir -p "$HOME" "$XDG_CONFIG_HOME/envmaker" "$source/parts" "$source/common/pkg" "$source/hooks/post-stow.d"
+    printf 'source.demo=%s\n' "$source" > "$XDG_CONFIG_HOME/envmaker/config"
+    printf 'source\n' > "$source/common/pkg/.setting"
+    printf '%s\n' '#!/bin/sh' 'printf "stack hook wrote to stdout\n"' > "$source/hooks/post-stow.d/10-print"
+    chmod +x "$source/hooks/post-stow.d/10-print"
+
+    output=$("${cli[@]}" listdirs)
+    assert_contains "$output" "demo:$source/common" 'stack listdirs qualifies text paths'
+    output=$("${cli[@]}" --json --verbose listdirs 2>"$case_dir/stderr")
+    assert_cli_json "$output" "{\"mode\":\"stack\",\"directories\":[{\"path\":\"$source/common\",\"source_id\":\"demo\",\"exists\":true}]}"
+    output=$("${cli[@]}" --dry-run execstow restow)
+    assert_contains "$output" 'Overlay apply preview.' 'stack preview defaults to text'
+    [[ ! -e "$XDG_STATE_HOME/envmaker" ]] || fail 'stack preview created state'
+    if ASSUME_YES=0 "${cli[@]}" --json execstow stow </dev/null >"$case_dir/stdout" 2>"$case_dir/stderr"; then
+        fail 'noninteractive stack stow without confirmation succeeded'
+    fi
+    [[ ! -s "$case_dir/stdout" ]] || fail 'failed stack confirmation contaminated stdout'
+    assert_contains "$(<"$case_dir/stderr")" 'confirmation required' 'confirmation refusal goes to stderr'
+    output=$("${cli[@]}" --json --verbose --yes execstow stow 2>"$case_dir/stderr")
+    python3 -I -c 'import json, sys; result = json.load(sys.stdin); assert result["generation"] and result["operation"]' <<< "$output"
+    assert_contains "$(<"$case_dir/stderr")" 'stack hook wrote to stdout' 'stack hook output goes to stderr'
+    assert_contains "$(<"$case_dir/stderr")" 'Stow transition:' 'stack verbose diagnostics go to stderr'
+    output=$("${cli[@]}" execstow restow 2>"$case_dir/stderr")
+    assert_contains "$output" 'already up to date' 'stack no-op defaults to a text outcome'
+    target="$HOME/.setting"
+    mv "$source" "$source-gone"
+    output=$("${cli[@]}" --json --yes --dry-run del)
+    assert_cli_json "$output" '{"kind":"overlay-delete-preview","stow_simulation":false}'
+    [[ -L "$target" ]] || fail 'stack deletion preview removed a link'
+    output=$("${cli[@]}" --json --yes execstow delete)
+    assert_cli_json "$output" '{"generation":null}'
+    [[ ! -L "$target" ]] || fail 'stack delete did not remove the recorded link'
+)
+
 test_debug_does_not_imply_dry_run() {
     local tmpdir
     local test_home
@@ -400,8 +524,7 @@ test_non_interactive_without_yes_aborts_with_error() {
         "$stderr" \
         "envmaker.sh: confirmation required but stdin is not a TTY; pass --yes to continue" \
         "non-interactive confirmation without --yes should output actionable stderr message"
-    assert_not_contains "$stdout" "Failed at" "non-interactive refusal without --yes must not emit ERR trap output on stdout"
-    assert_not_contains "$stdout" "Trace:" "non-interactive refusal without --yes must not emit ERR trap trace on stdout"
+    assert_no_err_trap_trace "$stdout" "$stderr" "non-interactive refusal without --yes"
     assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "non-interactive refusal without --yes"
     sentinel_content="$(<"${run_tmpdir}/sentinel.txt")"
     [[ "$sentinel_content" == "keep" ]] || fail "unrelated sentinel content must stay unchanged"
@@ -840,6 +963,256 @@ test_checkout_registration_missing_and_symlinked_registry() (
     assert_file_content "$work/registry" untouched 'symlink target must stay untouched'
 )
 
+check_checkout_registration_preserves_edit() (
+    local kind="$1"
+    local work home root config output failed=0
+    work=$(mktemp -d "$TMPDIR/case.XXXXXX")
+    home="$work/home"
+    root="$work/dotfiles"
+    config="$home/.config/envmaker/config"
+    mkdir -p "$root/common/app" "$root/parts" "${config%/*}"
+    printf 'payload\n' >"$root/common/app/.rc"
+    printf '# initial\nenvmaker.checkout=/initial\n' >"$config"
+    printf '# changed\nenvmaker.checkout=/initial\n' >"$work/expected"
+    if [[ $kind == replacement ]]; then
+        cp "$work/expected" "$work/staged"
+        ln "$work/staged" "$work/expected-inode"
+    else
+        ln "$config" "$work/expected-inode"
+    fi
+
+    cat >"$work/CheckoutEdit.pm" <<'PERL'
+package CheckoutEdit;
+use strict;
+use warnings;
+use Envmaker::TargetGuard ();
+our @edit_stat;
+BEGIN {
+    if ($0 =~ m{(?:^|/)register_checkout\.pl\z} && $ENV{TEST_REGISTRY_EDIT} eq 'in-place') {
+        # Keep the real device, inode, mode, owner, size and mtime. Present
+        # the pre-edit ctime in both fresh observations to model unchanged
+        # timestamp resolution without relying on the clock.
+        *CORE::GLOBAL::lstat = sub (_) {
+            my @entry = CORE::lstat($_[0]);
+            keep_ctime(\@entry);
+            return wantarray ? @entry : !!@entry;
+        };
+        *CORE::GLOBAL::stat = sub (_) {
+            my @entry = CORE::stat($_[0]);
+            keep_ctime(\@entry);
+            return wantarray ? @entry : !!@entry;
+        };
+    }
+}
+sub keep_ctime {
+    my ($entry) = @_;
+    if (@edit_stat && @$entry && $entry->[0] == $edit_stat[0] && $entry->[1] == $edit_stat[1]) {
+        $entry->[10] = $edit_stat[10];
+    }
+}
+if ($0 =~ m{(?:^|/)register_checkout\.pl\z}) {
+    no warnings 'redefine';
+    my $snapshot_check = \&Envmaker::TargetGuard::require_file_snapshot;
+    my $edited = 0;
+    *Envmaker::TargetGuard::require_file_snapshot = sub {
+        # Edit the registry immediately before the final snapshot check.
+        if (!$edited++) {
+            my ($config, $fixture) = @ENV{qw(TEST_REGISTRY TEST_REGISTRY_FIXTURE)};
+            if ($ENV{TEST_REGISTRY_EDIT} eq 'replacement') {
+                rename "$fixture/staged", $config or die "Replace $config: $!";
+            } else {
+                @edit_stat = CORE::stat($config) or die "Inspect $config: $!";
+                open my $expected, '<', "$fixture/expected" or die "Read fixture: $!";
+                my $bytes = do { local $/; <$expected> };
+                length($bytes) == $edit_stat[7] or die "Fixture edit must preserve size";
+                open my $output, '>', $config or die "Edit $config: $!";
+                print {$output} $bytes or die "Write $config: $!";
+                close $output or die "Close $config: $!";
+                utime @edit_stat[8, 9], $config or die "Restore registry mtime: $!";
+            }
+        }
+        return $snapshot_check->(@_);
+    };
+}
+1;
+PERL
+    output=$(with_test_home "$home" env PERL5LIB="$work:$REPO_ROOT/bin" PERL5OPT=-MCheckoutEdit \
+        TEST_REGISTRY="$config" TEST_REGISTRY_FIXTURE="$work" TEST_REGISTRY_EDIT="$kind" \
+        bash "$ENVMAKER_SH" --dotfiles-dir "$root" execstow restow 2>&1)
+    [[ "$config" -ef "$work/expected-inode" ]] ||
+        { printf 'ASSERTION FAILED: %s registry inode must survive\n' "$kind"; failed=1; }
+    cmp "$work/expected" "$config" ||
+        { printf 'ASSERTION FAILED: %s registry bytes must survive\n' "$kind"; failed=1; }
+    [[ "$home/.rc" -ef "$root/common/app/.rc" && -L "$home/.rc" ]] ||
+        fail 'registration refusal must preserve successful apply'
+    (assert_contains "$output" "registry changed before replacement: $config; reconcile before retrying" \
+        "$kind registry refusal must identify the path and reconciliation") || failed=1
+
+    output=$(with_test_home "$home" bash "$ENVMAKER_SH" --dotfiles-dir "$root" execstow restow 2>&1)
+    assert_not_contains "$output" 'could not register its checkout' 'clean registration retry must succeed'
+    printf '# changed\nenvmaker.checkout="%s"\n' "$REPO_ROOT" >"$work/expected-retry"
+    cmp "$work/expected-retry" "$config" || fail 'retry must register the checkout and preserve the edit'
+    return "$failed"
+)
+
+test_checkout_registration_preserves_replacement() {
+    check_checkout_registration_preserves_edit replacement
+}
+
+test_checkout_registration_preserves_in_place_edit() {
+    check_checkout_registration_preserves_edit in-place
+}
+
+check_checkout_registration_staging() {
+    local work
+    work=$(mktemp -d "$TMPDIR/case.XXXXXX")
+    LC_ALL=C perl -I"$REPO_ROOT/tests" - "$REPO_ROOT/bin/register_checkout.pl" \
+        "$REPO_ROOT/tests" "$work" "$@" <<'PERL'
+use strict;
+use warnings;
+use Fcntl qw(S_IMODE);
+use POSIX ();
+use Test::More;
+
+sub write_bytes {
+    my ($path, $bytes) = @_;
+    open my $fh, '>:raw', $path or die "$path: $!";
+    print {$fh} $bytes or die "$path: $!";
+    close $fh or die "$path: $!";
+}
+
+sub read_bytes {
+    my ($path) = @_;
+    open my $fh, '<:raw', $path or die "$path: $!";
+    local $/;
+    return <$fh> // '';
+}
+
+sub entries {
+    my ($path) = @_;
+    opendir my $dh, $path or die "$path: $!";
+    return sort grep { $_ ne '.' && $_ ne '..' } readdir $dh;
+}
+
+my ($writer, $test_lib, $work, @cases) = @ARGV;
+my %signals = (HUP => POSIX::SIGHUP(), INT => POSIX::SIGINT(), TERM => POSIX::SIGTERM());
+my $entry = qq{envmaker.checkout="/checkout"\n};
+for my $case (@cases) {
+    subtest $case => sub {
+        my $root = "$work/$case";
+        my $registry = "$root/registry/config";
+        my $tmp = "$root/tmp";
+        for my $dir ($root, "$root/registry", $tmp) {
+            mkdir $dir or die "$dir: $!";
+        }
+        my $sentinel = "$root/registry/.config.sentinel";
+        write_bytes($sentinel, "unrelated staging name\n");
+        write_bytes("$tmp/sentinel", "unrelated temporary file\n");
+        my $before = $case eq 'current' ? $entry : $case eq 'empty' ? '' : "# retained\r\n";
+        if ($case ne 'missing') {
+            write_bytes($registry, $before);
+            chmod 0640, $registry or die "Set registry mode: $!";
+            link $registry, "$root/original" or die "Record registry inode: $!";
+        }
+        if ($case eq 'replace-stage') {
+            write_bytes("$root/replacement", "replacement staging inode\n");
+            link "$root/replacement", "$root/replacement-inode" or die "Record replacement inode: $!";
+        }
+
+        my $pid = fork();
+        defined $pid or die "fork: $!";
+        if (!$pid) {
+            $ENV{TMPDIR} = $tmp;
+            $ENV{STAGING_DESTINATION} = 'config';
+            $ENV{STAGING_REPLACEMENT} = "$root/replacement";
+            # A write fault also detects unexpected staging on a no-op.
+            $ENV{STAGING_FAULT} = $case =~ /\A(?:missing|current)\z/ ? 'write' : $case;
+            @SIG{keys %signals} = ('DEFAULT') x keys %signals;
+            $SIG{TERM} = 'IGNORE' if $case eq 'ignore';
+            open STDERR, '>', "$root/stderr" or die "Capture registry diagnostics: $!";
+            my @command = ($^X, "-I$test_lib", '-MStagingFault');
+            if ($case eq 'handler') {
+                push @command, '-e', '
+                    $SIG{TERM} = sub { print STDERR "Caller handled $_[0]\n" };
+                    my $writer = shift @ARGV;
+                    do $writer;
+                    die $@ if $@;
+                ';
+            }
+            exec @command, $writer, $registry, '/checkout' or die "exec: $!";
+        }
+        waitpid($pid, 0) == $pid or die "waitpid: $!";
+        my $wait = $?;
+        my $warning = "Warning: envmaker could not register its checkout in $registry: ";
+        my $boundary = "Signal at staged rename\n";
+        my $success = $case =~ /\A(?:handler|ignore|empty)\z/;
+        if (exists $signals{$case}) {
+            is($wait, $signals{$case}, 'raw wait status reports the original signal');
+            is(read_bytes("$root/stderr"), $boundary, 'signal delivered before rename');
+        } elsif ($case =~ /\A(?:write|rename|replace-stage)\z/) {
+            my $message = $case eq 'write' ? 'cannot write temporary registry' : 'cannot replace registry';
+            is($wait, 1 << 8, 'exit status is 1');
+            is(read_bytes("$root/stderr"), "$warning$message: Input/output error\n", 'original warning');
+        } else {
+            is($wait, 0, 'exit status is 0');
+            my %diagnostics = (
+                missing => "envmaker: checkout registration skipped because $registry does not exist.\n",
+                handler => $boundary . "Caller handled TERM\n",
+                ignore => $boundary,
+            );
+            is(read_bytes("$root/stderr"), $diagnostics{$case} // '', 'expected diagnostic');
+        }
+
+        my @expected_names = ('.config.sentinel');
+        if ($case eq 'missing') {
+            ok(!-e $registry, 'registry stays absent');
+        } else {
+            push @expected_names, 'config';
+            is(read_bytes($registry), $success ? $before . $entry : $before, 'registry bytes');
+            is(S_IMODE((stat $registry)[2]), 0640, 'registry mode');
+        }
+        if ($case eq 'current') {
+            my @original = stat "$root/original";
+            my @current = stat $registry;
+            is_deeply([@current[0, 1]], [@original[0, 1]], 'current registry keeps its inode');
+        }
+        if ($case eq 'replace-stage') {
+            my ($replacement) = grep { /^\.config\./ && $_ ne '.config.sentinel' } entries("$root/registry");
+            ok(defined $replacement, 'staging replacement survives cleanup');
+            if (defined $replacement) {
+                my @expected = stat "$root/replacement-inode";
+                my @found = lstat "$root/registry/$replacement";
+                is_deeply([@found[0, 1]], [@expected[0, 1]], 'replacement keeps its inode');
+                is(read_bytes("$root/registry/$replacement"), "replacement staging inode\n", 'replacement bytes');
+                push @expected_names, $replacement;
+            }
+        }
+        is_deeply([entries("$root/registry")], [sort @expected_names], 'no staging residue in registry directory');
+        is_deeply([entries($tmp)], ['sentinel'], 'no staging residue in TMPDIR');
+        is(read_bytes($sentinel), "unrelated staging name\n", 'same-prefix sentinel unchanged');
+        is(read_bytes("$tmp/sentinel"), "unrelated temporary file\n", 'TMPDIR sentinel unchanged');
+    };
+}
+done_testing;
+PERL
+}
+
+test_checkout_registration_cleans_staging_on_signals() {
+    check_checkout_registration_staging HUP INT TERM
+}
+
+test_checkout_registration_cleans_staging_on_io_errors() {
+    check_checkout_registration_staging write rename
+}
+
+test_checkout_registration_preserves_staging_replacement() {
+    check_checkout_registration_staging replace-stage
+}
+
+test_checkout_registration_preserves_dispositions_and_registry_cases() {
+    check_checkout_registration_staging handler ignore missing current empty
+}
+
 test_del_non_interactive_without_and_with_yes() {
     local tmpdir
     local test_home
@@ -848,6 +1221,7 @@ test_del_non_interactive_without_and_with_yes() {
     local run_tmpdir
     local status
     local output
+    local summary_count
 
     tmpdir="$(mktemp -d "$TMPDIR/case.XXXXXX")"
 
@@ -883,6 +1257,9 @@ test_del_non_interactive_without_and_with_yes() {
         TMPDIR="$run_tmpdir" HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" TERM=dumb bash "$ENVMAKER_SH" --yes del </dev/null
     )"
     assert_contains "$output" "Links to remove:" "del should list links to remove"
+    summary_count=$(grep -Fxc 'Removed 1 managed link(s).' <<< "$output") ||
+        fail "del must print a removal summary"
+    [[ "$summary_count" -eq 1 ]] || fail "del must print the removal summary exactly once (got $summary_count)"
     [[ ! -e "$target_link" && ! -L "$target_link" ]] || {
         echo "ASSERTION FAILED: successful del should remove the symlink"
         exit 1
@@ -1317,6 +1694,84 @@ EOF
     [[ "$sentinel_content" == "keep" ]] || fail "unrelated sentinel content must stay unchanged"
 }
 
+test_create_temp_file_registers_path_on_sigterm() {
+    local tmpdir run_tmpdir helper_source status=0
+
+    tmpdir=$(mktemp -d "$TMPDIR/case.XXXXXX")
+    run_tmpdir="$tmpdir/run tmp"
+    helper_source="$tmpdir/temp_helpers.sh"
+    mkdir -p "$run_tmpdir"
+    printf 'keep\n' > "$tmpdir/expected"
+    cp "$tmpdir/expected" "$run_tmpdir/sentinel.txt"
+    sed '/^usage() {$/,$d' "$ENVMAKER_SH" > "$helper_source"
+
+    TMPDIR="$run_tmpdir" bash -s -- "$helper_source" > "$tmpdir/stdout" <<'BASH' || status=$?
+source "$1"
+trap '
+    if [[ ${FUNCNAME[0]:-} == create_temp_file && $BASH_COMMAND == "ENVMAKER_TEMP_FILES+="* ]]; then
+        trap - DEBUG
+        [[ -f "$tmp_file" ]] || exit 98
+        kill -TERM "$$"
+    fi
+' DEBUG
+create_temp_file allocated
+exit 99
+BASH
+    [[ $status -eq 143 ]] || fail "SIGTERM before temp registration must exit 143 (got $status)"
+    [[ ! -s "$tmpdir/stdout" ]] || fail "SIGTERM during temp registration must leave stdout empty"
+    assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "SIGTERM before temp registration"
+    cmp -s "$tmpdir/expected" "$run_tmpdir/sentinel.txt" || fail "unrelated sentinel content must stay unchanged"
+}
+
+test_create_temp_file_survives_signal_to_allocator() {
+    local tmpdir run_tmpdir helper_source real_mktemp signal expected_status status
+
+    tmpdir=$(mktemp -d "$TMPDIR/case.XXXXXX")
+    run_tmpdir="$tmpdir/run tmp"
+    helper_source="$tmpdir/temp_helpers.sh"
+    real_mktemp=$(command -v mktemp)
+    mkdir -p "$run_tmpdir" "$tmpdir/bin"
+    printf 'keep\n' > "$tmpdir/expected"
+    cp "$tmpdir/expected" "$run_tmpdir/sentinel.txt"
+    sed '/^usage() {$/,$d' "$ENVMAKER_SH" > "$helper_source"
+
+    cat > "$tmpdir/bin/mktemp" <<'BASH'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+    printf 'Usage: mktemp [args...] (test allocator shim)\n'
+    exit 0
+fi
+created=$("$REAL_MKTEMP" "$@")
+# Deliver both signals at the same checkpoint, while the probe is still
+# waiting for the pathname. Both PIDs belong to this probe invocation.
+kill -s "$PROBE_SIGNAL" "$PROBE_PID" "$$"
+printf '%s\n' "$created"
+BASH
+    chmod +x "$tmpdir/bin/mktemp"
+
+    for signal in HUP INT TERM; do
+        case "$signal" in
+            HUP) expected_status=129 ;;
+            INT) expected_status=130 ;;
+            TERM) expected_status=143 ;;
+        esac
+
+        status=0
+        TMPDIR="$run_tmpdir" PATH="$tmpdir/bin:$PATH" REAL_MKTEMP="$real_mktemp" PROBE_SIGNAL="$signal" \
+            bash -s -- "$helper_source" > "$tmpdir/stdout" <<'BASH' || status=$?
+source "$1"
+export PROBE_PID=$$
+create_temp_file allocated
+exit 99
+BASH
+        [[ $status -eq $expected_status ]] || fail "$signal to probe and allocator must exit $expected_status (got $status)"
+        [[ ! -s "$tmpdir/stdout" ]] || fail "$signal during temp allocation must leave stdout empty"
+        assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "$signal during temp allocation"
+        cmp -s "$tmpdir/expected" "$run_tmpdir/sentinel.txt" || fail "unrelated sentinel content must stay unchanged"
+    done
+}
+
 test_release_temp_file_preserves_registry_on_sigterm() {
     local tmpdir
     local run_tmpdir
@@ -1464,6 +1919,14 @@ EOF
     [[ "$sentinel_content" == "keep" ]] || fail "unrelated sentinel content must stay unchanged"
 }
 
+assert_no_err_trap_trace() {
+    local stdout="$1" stderr="$2" context="$3"
+    assert_not_contains "$stdout" "Failed at" "$context must not emit ERR trap output on stdout"
+    assert_not_contains "$stdout" "Trace:" "$context must not emit ERR trap trace on stdout"
+    assert_not_contains "$stderr" "Failed at" "$context must not emit ERR trap output on stderr"
+    assert_not_contains "$stderr" "Trace:" "$context must not emit ERR trap trace on stderr"
+}
+
 test_non_zero_exit_omits_err_trap_trace() {
     local tmpdir
     local test_home
@@ -1473,7 +1936,7 @@ test_non_zero_exit_omits_err_trap_trace() {
     local stdout
     local stderr
     local help_stdout
-    local expected_stdout
+    local expected_stderr
     local sentinel_content
     local status
 
@@ -1488,7 +1951,7 @@ test_non_zero_exit_omits_err_trap_trace() {
     help_stdout="$(
         TMPDIR="$run_tmpdir" HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" TERM=dumb bash "$ENVMAKER_SH" --help </dev/null
     )"
-    expected_stdout="$(printf 'Unknown option: --no-such-option\n%s' "$help_stdout")"
+    expected_stderr="$(printf 'Unknown option: --no-such-option\n%s' "$help_stdout")"
 
     status=0
     TMPDIR="$run_tmpdir" HOME="$test_home" XDG_CONFIG_HOME="$test_home/.config" XDG_STATE_HOME="$test_home/.local/state" XDG_DATA_HOME="$test_home/.local/share" XDG_CACHE_HOME="$test_home/.cache" TERM=dumb bash "$ENVMAKER_SH" --no-such-option </dev/null >"$stdout_file" 2>"$stderr_file" || status=$?
@@ -1496,10 +1959,9 @@ test_non_zero_exit_omits_err_trap_trace() {
     stdout="$(<"$stdout_file")"
     stderr="$(<"$stderr_file")"
     [[ $status -eq 1 ]] || fail "unknown option must exit 1 (got $status)"
-    [[ -z "$stderr" ]] || fail "unknown option must not write to stderr (got: $stderr)"
-    assert_not_contains "$stdout" "Failed at" "unknown option must not emit ERR trap output on stdout"
-    assert_not_contains "$stdout" "Trace:" "unknown option must not emit ERR trap trace on stdout"
-    [[ "$stdout" == "$expected_stdout" ]] || fail "unknown option stdout must contain only the error and usage text"
+    assert_no_err_trap_trace "$stdout" "$stderr" "unknown option"
+    [[ ! -s "$stdout_file" ]] || fail "unknown option must not write to stdout (got: $stdout)"
+    [[ "$stderr" == "$expected_stderr" ]] || fail "unknown option stderr must contain only the error and usage text"
     assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "unknown option usage error"
     sentinel_content="$(<"${run_tmpdir}/sentinel.txt")"
     [[ "$sentinel_content" == "keep" ]] || fail "unrelated sentinel content must stay unchanged"
@@ -1511,9 +1973,8 @@ test_non_zero_exit_omits_err_trap_trace() {
     stderr="$(<"$stderr_file")"
     [[ $status -eq 1 ]] || fail "conflicting --source and --dotfiles-dir refusal must exit 1 (got $status)"
     assert_contains "$stderr" "Cannot combine --source with --dotfiles-dir" "refusal must report the conflict on stderr"
-    assert_not_contains "$stdout" "Failed at" "refused run must not emit ERR trap output on stdout"
-    assert_not_contains "$stdout" "Trace:" "refused run must not emit ERR trap trace on stdout"
-    [[ -z "$stdout" ]] || fail "refused run must not write to stdout (got: $stdout)"
+    assert_no_err_trap_trace "$stdout" "$stderr" "refused run"
+    [[ ! -s "$stdout_file" ]] || fail "refused run must not write to stdout (got: $stdout)"
     assert_tmpdir_only_sentinel "$run_tmpdir" "sentinel.txt" "conflicting option refusal"
 }
 
@@ -4171,7 +4632,7 @@ test_legacy_links_empty_scan_succeeds() {
     write_dotfiles_config "$test_home" "$dotfiles_dir"
     ln -s "${tmpdir}/elsewhere" "${test_home}/.unrelated"
 
-    assert_ls_lists "$test_home" "ls of an empty scan prints only the header"
+    assert_ls_lists "$test_home" "ls must report zero links" "No links managed by ${dotfiles_dir} were found."
     # No confirmation is needed when there is nothing to remove.
     output=$(legacy_envmaker "$test_home" del </dev/null) || fail "del of an empty scan must succeed"
     assert_contains "$output" "No links managed by ${dotfiles_dir} were found." "del must report zero links"
@@ -4347,6 +4808,8 @@ if [[ $# -gt 0 ]]; then
     exit 0
 fi
 
+test_legacy_cli_output_formats
+test_stack_cli_output_formats
 test_debug_does_not_imply_dry_run
 test_config_file_sets_dotfiles_directory
 test_dotfiles_directory_argument_is_required_without_config
@@ -4373,6 +4836,12 @@ test_post_stow_hooks_run_after_real_stow_only
 test_failing_post_stow_hook_warns_but_preserves_stow_status
 test_checkout_registration_applies_only
 test_checkout_registration_missing_and_symlinked_registry
+test_checkout_registration_preserves_replacement
+test_checkout_registration_preserves_in_place_edit
+test_checkout_registration_cleans_staging_on_signals
+test_checkout_registration_cleans_staging_on_io_errors
+test_checkout_registration_preserves_staging_replacement
+test_checkout_registration_preserves_dispositions_and_registry_cases
 test_completion_import_keeps_shellinclude_real_in_fresh_home
 test_completion_import_unfolds_fold_owned_by_another_package
 test_completion_import_refuses_external_directory_symlink
@@ -4382,6 +4851,8 @@ test_completion_import_cleans_up_when_preparation_is_interrupted
 test_restow_stops_before_stow_on_inspection_failure
 test_restow_cleans_up_temp_files_when_stow_fails
 test_restow_cleans_up_first_snapshot_when_second_allocation_fails
+test_create_temp_file_registers_path_on_sigterm
+test_create_temp_file_survives_signal_to_allocator
 test_release_temp_file_preserves_registry_on_sigterm
 test_restow_cleans_up_temp_files_on_sigterm
 test_non_zero_exit_omits_err_trap_trace

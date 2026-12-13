@@ -3,7 +3,8 @@ use warnings;
 use Errno qw(ENOENT);
 use Fcntl qw(:DEFAULT :flock :mode);
 use File::Basename qw(dirname basename);
-use File::Temp ();
+use lib File::Basename::dirname(__FILE__);
+use Envmaker::TargetGuard;
 
 sub register_checkout {
     my ($registry, $checkout) = @_;
@@ -25,44 +26,41 @@ sub register_checkout {
 
     sysopen(my $input, $name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         or die "cannot open registry: $!\n";
-    binmode $input;
     flock($input, LOCK_EX | LOCK_NB) or die "cannot lock registry: $!\n";
     my @opened = stat $input;
     @opened && $opened[0] == $original[0] && $opened[1] == $original[1]
         && S_ISREG($opened[2]) && $opened[4] == $<
         or die "registry changed before reading\n";
 
+    my $snapshot = Envmaker::TargetGuard::file_snapshot($name, $input);
+    my ($before, $after, $seen) = ($snapshot->{bytes}, '', 0);
     my $entry = qq{envmaker.checkout="$checkout"};
-    my ($before, $after, $seen) = ('', '', 0);
-    local $! = 0;
-    while (defined(my $line = <$input>)) {
-        $before .= $line;
+    for my $line (split /(?<=\n)/, $before) {
         if ($line =~ /\A[[:space:]]*envmaker\.checkout[[:space:]]*=/) {
             $after .= $entry . ($line =~ /(\r?\n)\z/ ? $1 : '') unless $seen++;
         } else {
             $after .= $line;
         }
     }
-    die "cannot read registry: $!\n" if $!;
     if (!$seen) {
         $after .= "\n" if length($after) && $after !~ /\n\z/;
         $after .= "$entry\n";
     }
     return 1 if $before eq $after;
 
-    my $temporary = File::Temp->new(TEMPLATE => '.config.XXXXXX', DIR => '.');
-    binmode $temporary;
-    print {$temporary} $after or die "cannot write temporary registry: $!\n";
-    $temporary->flush && $temporary->sync or die "cannot sync temporary registry: $!\n";
-    close $temporary or die "cannot close temporary registry: $!\n";
-    chmod(S_IMODE($opened[2]), $temporary->filename)
-        or die "cannot preserve registry mode: $!\n";
+    Envmaker::TargetGuard::publish_staged_file('.config.XXXXXX', '.', $name, sub {
+        my ($fh, $temporary) = @_;
+        binmode $fh or die "cannot set binary mode for temporary registry: $!\n";
+        print {$fh} $after or die "cannot write temporary registry: $!\n";
+        $fh->flush && $fh->sync or die "cannot sync temporary registry: $!\n";
+        close $fh or die "cannot close temporary registry: $!\n";
+        chmod(S_IMODE($opened[2]), $temporary)
+            or die "cannot preserve registry mode: $!\n";
 
-    my @current = lstat $name;
-    @current && join(':', @current[0, 1, 2, 4, 7, 9, 10]) eq
-        join(':', @opened[0, 1, 2, 4, 7, 9, 10])
-        or die "registry changed before replacement\n";
-    rename($temporary->filename, $name) or die "cannot replace registry: $!\n";
+        Envmaker::TargetGuard::require_file_snapshot($name, $snapshot,
+            "registry changed before replacement: $registry; reconcile before retrying",
+            0, 1, 2, 4, 7, 9, 10);
+    }, sub { die "cannot replace registry: $!\n"; });
     return 1;
 }
 

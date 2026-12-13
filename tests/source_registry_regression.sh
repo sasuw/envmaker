@@ -273,7 +273,7 @@ test_ruleless_parts_never_execute() (
         else
             printf 'source.generic=%s\nsource.personal="%s"\n' "$GENERIC" "$PERSONAL" > "$CONFIG"
             prefix='personal:'
-            commands=(listdirs plan 'explain .demoapp-file' '--dry-run execstow restow')
+            commands=(listdirs plan '--json explain .demoapp-file' '--dry-run execstow restow')
         fi
         for command in "${commands[@]}"; do
             : > "$TRIPWIRE_LOG"
@@ -287,7 +287,7 @@ test_ruleless_parts_never_execute() (
             case "$command" in
                 listdirs) contains "$output" "$prefix$PERSONAL/parts/application/demoapp" ;;
                 plan) contains "$output" "$PERSONAL/parts/application/demoapp/pkg" ;;
-                explain*) contains "$output" '"source_id":"personal"' ;;
+                '--json explain '*) contains "$output" '"source_id":"personal"' ;;
             esac
         done
     done

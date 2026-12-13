@@ -4,12 +4,13 @@ use warnings;
 use Cwd qw(abs_path);
 use File::Basename ();
 use lib File::Basename::dirname(__FILE__);
+use Envmaker::CLIOutput qw(emit);
 use Envmaker::OverlayState;
 use Envmaker::StowRuntime qw(load_stow);
 my ($exe, $version, @arguments) = @ARGV;
 @ARGV = @arguments;
-my $usage = "Usage: envmaker.sh recover inspect|resume|restore\n"
-    . "       envmaker.sh [--dry-run] recover rebind-device OLD_DEVICE FILESYSTEM_UUID\n";
+my $usage = "Usage: envmaker.sh [--json] recover inspect|resume|restore\n"
+    . "       envmaker.sh [--json] [--dry-run] recover rebind-device OLD_DEVICE FILESYSTEM_UUID\n";
 if (@ARGV == 1 && $ARGV[0] =~ /^--?h(?:elp)?$/) {
     print $usage, "Uses HOME and XDG_STATE_HOME only; no source discovery. inspect is read-only.\n";
     exit 0;
@@ -30,14 +31,14 @@ my $legacy_names = ($has_old && !$has_new) ? 1 : 0;
 if ($action eq 'rebind-device') {
     my (undef, $preview, $device, $uuid) = @ARGV;
     my $state = Envmaker::OverlayState->new(mode => $preview ? 'inspect' : 'recovery', legacy_names => $legacy_names);
-    print Envmaker::TargetGuard::json()->encode($state->rebind_device($device, $uuid, $preview)), "\n";
+    emit($action, $state->rebind_device($device, $uuid, $preview), $preview);
 } elsif ($action ne 'inspect') {
     # Re-exec through the same configured interpreter used by apply/transition.
     # The helper is loaded from a fixed repository path, never from state JSON.
     my $runtime = load_stow($exe, $version);
     my $state = Envmaker::OverlayState->new(mode => 'recovery', runtime => $runtime, legacy_names => $legacy_names);
-    print Envmaker::TargetGuard::json()->encode($state->recover($action)), "\n";
+    emit($action, $state->recover($action));
 } else {
     my $state = Envmaker::OverlayState->new(mode => 'inspect', legacy_names => $legacy_names);
-    print Envmaker::TargetGuard::json()->encode($state->recover($action)), "\n";
+    emit($action, $state->recover($action));
 }

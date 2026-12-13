@@ -129,8 +129,53 @@ sub run_status {
     my ($out, $err) = (scalar read_file($out_file), scalar read_file($err_file));
     ($out, $err) = map { defined $_ ? $_ : '' } $out, $err;
     unlink $out_file, $err_file;
-    return ($status, $out, $err);
+    return ($status, $out, $err, $wait);
 }
+
+case_test('failed config staging preserves legacy bytes and removes only its own file', sub {
+    for my $fault (qw(write sync rename TERM)) {
+        my $f = fixture();
+        my $config = "dotfiles_dir=$f->{generic}\n# preserve these bytes\n";
+        my $dir = dirname($f->{new_config});
+        my $sentinel = "$dir/.config.sentinel";
+        my $temporary_dir = "$f->{base}/tmp";
+        write_file($f->{old_config}, $config);
+        write_file($sentinel, "unrelated staging name\n");
+        write_file("$temporary_dir/sentinel", "unrelated temporary file\n");
+        local $f->{env}{TMPDIR} = $temporary_dir;
+        local $f->{env}{LC_ALL} = 'C';
+        local $f->{env}{STAGING_FAULT} = $fault;
+        local $f->{env}{STAGING_DESTINATION} = $f->{new_config};
+        my (undef, undef, $err, $wait) = run_status($f, $perl, "-I$repo/bin", "-I$repo/tests",
+            '-MStagingFault', "$repo/bin/migrate_names.pl", $stow_exec, $version,
+            '--preview', 0, '--reapply-mode', 'none');
+
+        if ($fault eq 'TERM') {
+            is($wait, POSIX::SIGTERM(), "$fault: raw wait status reports the original signal");
+            is($err, "Signal at staged rename\n", "$fault: signal delivered before rename");
+        } elsif ($fault eq 'rename') {
+            is($wait, 21 << 8, "$fault: original errno-derived exit status");
+            is($err, "envmaker: Cannot install $f->{new_config}: Is a directory\n", "$fault: original diagnostic");
+            ok(-d $f->{new_config}, "$fault: post-preflight rename obstruction survives");
+        } else {
+            is($wait, 5 << 8, "$fault: original errno-derived exit status");
+            like($err, qr{\Aenvmaker: Cannot $fault \Q$dir/.config.\E[^\n]+: Input/output error\n\z},
+                "$fault: original diagnostic");
+        }
+        is(-f $f->{old_config} ? read_file($f->{old_config}) : undef, $config,
+            "$fault: legacy config is byte-identical");
+        ok(!-f $f->{new_config} && !-l $f->{new_config}, "$fault: no new config published");
+        opendir my $stage, $dir or die $!;
+        is_deeply([grep { /^\.config\./ } readdir $stage], ['.config.sentinel'],
+            "$fault: only the unrelated staging name remains");
+        closedir $stage or die $!;
+        opendir my $tmp, $temporary_dir or die $!;
+        is_deeply([grep { !/^\.\.?$/ } readdir $tmp], ['sentinel'], "$fault: TMPDIR has no leftovers");
+        closedir $tmp or die $!;
+        is(read_file($sentinel), "unrelated staging name\n", "$fault: staging sentinel unchanged");
+        is(read_file("$temporary_dir/sentinel"), "unrelated temporary file\n", "$fault: TMPDIR sentinel unchanged");
+    }
+});
 
 my $reapply_hint = qr/^envmaker\.sh: migrate-names finished the name migration, but the final reapply failed/m;
 
@@ -310,12 +355,21 @@ case_test 'migrate-names migrates an applied stack installation end-to-end' => s
     ok($dry_ok, 'stack --dry-run migrate-names succeeds') or diag($dry_err, $dry_out);
     like($dry_out, qr/Would remove 2 stack-managed link\(s\)/, 'dry-run reports stack link count');
     like($dry_out, qr/mode: stack/, 'dry-run reports stack reapply');
+    my ($dry_json_ok, $dry_json, $dry_json_err) = envmaker($f, '--json', '--dry-run', 'migrate-names');
+    ok($dry_json_ok, 'stack name migration preview succeeds with --json') or diag($dry_json_err);
+    my $preview = JSON::PP->new->utf8->decode($dry_json);
+    ok($preview->{dry_run} && !$preview->{migrated} && $preview->{reapply},
+        'name migration preview reports the planned reapply without claiming a migration');
     like(readlink("$f->{home}/.setting"), qr{\.local/state/dotfiletracker/stow/}, 'dry-run preserves old links');
     ok(!-e $f->{new_state} && !-e $f->{new_lock} && !-e $f->{new_config}, 'dry-run creates no new paths');
 
     # Real migration removes old stack links, moves config, removes old state/owner/lock, and reapplies.
-    my ($mig_ok, $mig_out, $mig_err) = envmaker($f, '--yes', 'migrate-names');
+    my ($mig_ok, $mig_out, $mig_err) = envmaker($f, '--json', '--verbose', '--yes', 'migrate-names');
     ok($mig_ok, 'stack migrate-names succeeds') or diag($mig_err, $mig_out);
+    my $migration = JSON::PP->new->utf8->decode($mig_out);
+    ok($migration->{migrated} && $migration->{reapply} && !$migration->{dry_run},
+        'name migration and its child reapply produce one JSON result');
+    like($mig_err, qr/Reapplying dotfiles under envmaker names/, 'child reapply progress goes to stderr');
     ok(!-e $f->{old_config} && !-e $f->{old_state} && !-e $f->{old_lock} && !-e $f->{old_owner},
         'all legacy paths removed');
     ok(-f $f->{new_config} && -d $f->{new_state} && -f $f->{new_lock} && -f $f->{new_owner},
@@ -329,13 +383,13 @@ case_test 'migrate-names migrates an applied stack installation end-to-end' => s
         'migrated nested link points into envmaker state');
     is(read_file("$f->{home}/.setting"), "personal\n", 'migrated stack preserves winner precedence');
 
-    my ($ls_ok, $ls_out, $ls_err) = envmaker($f, 'ls');
+    my ($ls_ok, $ls_out, $ls_err) = envmaker($f, '--json', 'ls');
     ok($ls_ok, 'ls succeeds after stack migration') or diag($ls_err);
     my $listing = JSON::PP->new->utf8->decode($ls_out);
     is(scalar @{$listing->{targets}}, 2, 'ls lists both migrated targets');
     ok(!(grep { !$_->{owned} } @{$listing->{targets}}), 'all migrated targets are owned');
 
-    my ($restow_ok, $restow_out, $restow_err) = envmaker($f, 'execstow', 'restow');
+    my ($restow_ok, $restow_out, $restow_err) = envmaker($f, '--json', 'execstow', 'restow');
     ok($restow_ok && JSON::PP->new->utf8->decode($restow_out)->{noop}, 'subsequent restow is a clean no-op')
         or diag($restow_err, $restow_out);
 };
@@ -504,11 +558,15 @@ case_test 'migrate-names refuses pending journal and intent, while recover resol
                 "$kind/$action: refusal leaves legacy state untouched");
 
             # recover inspect and resume/restore work on the legacy state.
-            my ($insp_ok, $insp_out, $insp_err) = envmaker($f, 'recover', 'inspect');
-            ok($insp_ok && $insp_out =~ /"phase":/, "$kind/$action: recover inspect reads legacy operation")
+            my ($insp_ok, $insp_out, $insp_err) = envmaker($f, '--json', 'recover', 'inspect');
+            ok($insp_ok && JSON::PP->new->utf8->decode($insp_out)->{phase}, "$kind/$action: recover inspect reads legacy operation")
                 or diag($insp_err);
+            my ($text_ok, $inspection) = envmaker($f, 'recover', 'inspect');
+            ok($text_ok && $inspection =~ /^Pending operation .*\n.*\nPhase: /,
+                "$kind/$action: recovery inspection defaults to a text checkpoint");
             my ($rec_ok, $rec_out, $rec_err) = envmaker($f, 'recover', $action);
             ok($rec_ok, "$kind/$action: recover $action succeeds on legacy state") or diag($rec_err, $rec_out);
+            like($rec_out, qr/^(Resumed|Restored) the pending operation/, "$kind/$action: recovery reports its outcome");
             is(read_file("$f->{home}/.setting"), $action eq 'resume' ? "new\n" : "old\n",
                 "$kind/$action: recovered expected generation");
 
@@ -645,6 +703,141 @@ case_test 'migrate-names refuses conflicting old/new configs, state, locks, and 
         make_path($f->{old_state}, $f->{new_state});
         my ($ok, undef, $err) = envmaker($f, 'recover', 'inspect');
         ok(!$ok && $err =~ /Conflicting/, 'recover refuses conflicting old and new state');
+    }
+};
+
+case_test 'migration preserves replacements at control-state mutations' => sub {
+    for my $case (
+        ['before publication', 'old_config', 'before-publish', 0, 0],
+        ['destination appeared', 'new_config', 'before-publish', 0, 0],
+        ['after publication', 'old_config', 'before-unlink', 0, 1],
+        ['published copy changed', 'new_config', 'before-unlink', 0, 1],
+        ['duplicate source changed', 'old_config', 'before-unlink', 1, 1],
+        ['duplicate survivor changed', 'new_config', 'before-unlink', 1, 1],
+        ['move directory changed', 'old_dir', 'before-rmdir', 0, 1],
+        ['duplicate directory changed', 'old_dir', 'before-rmdir', 1, 1],
+        ['legacy state root changed', 'old_state', 'before-state-removal', 0, 1],
+    ) {
+        my ($name, $entry, $boundary, $duplicate, $published) = @$case;
+        my $f = fixture();
+        $f->{old_dir} = dirname($f->{old_config});
+        my $config = "dotfiles_dir=$f->{generic}\n";
+        my $edited_config = "$config# edited during migration\n";
+        my $state_marker = "legacy state\n";
+        write_file($f->{old_config}, $config);
+        write_file($f->{new_config}, $config) if $duplicate;
+        write_file("$f->{old_state}/marker", $state_marker);
+
+        my $replacement = "$f->{base}/replacement";
+        if ($entry eq 'old_dir') {
+            # An empty replacement would be removed by an unchecked rmdir.
+            make_path($replacement);
+        } elsif ($entry eq 'old_state') {
+            write_file("$replacement/marker", "replacement state\n");
+        } else {
+            write_file($replacement, $edited_config);
+        }
+        my @replacement_stat = lstat $replacement or die "$replacement: $!";
+        write_file("$f->{base}/ReplaceMigrationEntry.pm", <<'PERL');
+package ReplaceMigrationEntry;
+use Envmaker::TargetGuard;
+no warnings 'redefine';
+my ($path, $replacement, $boundary) = @ENV{qw(TEST_ENTRY TEST_REPLACEMENT TEST_BOUNDARY)};
+sub replace_at {
+    return unless $_[0] eq $boundary;
+    if (-d $path) {
+        rename $path, "$replacement.displaced" or die "Displace $path: $!";
+    }
+    rename $replacement, $path or die "Install replacement at $path: $!";
+}
+INIT {
+    my $snapshot_check = Envmaker::TargetGuard->can('require_file_snapshot');
+    if ($snapshot_check) {
+        my $destination_checks = 0;
+        *Envmaker::TargetGuard::require_file_snapshot = sub {
+            # The second absence check follows staging. Both source and
+            # destination cases run before the corresponding real check.
+            if ($boundary eq 'before-publish' && $_[0] eq $path
+                    && ($path eq $ENV{TEST_OLD_CONFIG} || ++$destination_checks == 2)) {
+                replace_at('before-publish');
+            }
+            return $snapshot_check->(@_);
+        };
+    }
+    for my $hook (
+        ['check_config_before_unlink', 'before-unlink', 1],
+        ['check_old_config_dir', 'before-rmdir', 1],
+        ['check_legacy_state_removal', 'before-state-removal', 2],
+    ) {
+        my ($function, $point, $ordinal) = @$hook;
+        my $original = main->can($function) or next;
+        my $seen = 0;
+        no strict 'refs';
+        *{"main::$function"} = sub {
+            replace_at($point) if ++$seen == $ordinal;
+            return $original->(@_);
+        };
+    }
+}
+1;
+PERL
+        {
+            local $f->{env}{TEST_ENTRY} = $f->{$entry};
+            local $f->{env}{TEST_REPLACEMENT} = $replacement;
+            local $f->{env}{TEST_BOUNDARY} = $boundary;
+            local $f->{env}{TEST_OLD_CONFIG} = $f->{old_config};
+            my ($ok, undef, $err) = run_cmd($f, $perl, "-I$f->{base}", "-I$repo/bin", '-MReplaceMigrationEntry',
+                "$repo/bin/migrate_names.pl", $stow_exec, $version, '--preview', 0, '--reapply-mode', 'none');
+            ok(!$ok, "$name: migration refuses");
+            like($err, qr/Migration input changed: \Q$f->{$entry}\E.*Reconcile before retrying.*stack teardown/s,
+                "$name: diagnostic names the changed input");
+        }
+        my @remaining = lstat $f->{$entry};
+        is_deeply([@remaining ? @remaining[0, 1] : ()], [@replacement_stat[0, 1]],
+            "$name: replacement inode survives");
+
+        if ($entry eq 'old_dir' || $entry eq 'old_state') {
+            ok(!-e $f->{old_config}, "$name: prior config step completed");
+        } else {
+            my $expected = $entry eq 'old_config' ? $edited_config : $config;
+            is(-f $f->{old_config} ? read_file($f->{old_config}) : undef, $expected,
+                "$name: legacy config bytes survive");
+        }
+        if ($published || $entry eq 'new_config') {
+            my $expected = $entry eq 'new_config' ? $edited_config : $config;
+            is(-f $f->{new_config} ? read_file($f->{new_config}) : undef, $expected,
+                "$name: destination config bytes survive");
+        } else {
+            ok(!-e $f->{new_config}, "$name: no config published");
+        }
+        if ($entry eq 'old_dir') {
+            my @entries;
+            if (opendir my $dh, $f->{old_dir}) {
+                @entries = readdir $dh;
+                closedir $dh or die "$f->{old_dir}: $!";
+            }
+            is_deeply([sort @entries], ['.', '..'], "$name: replacement directory remains empty");
+        }
+        my $marker = "$f->{old_state}/marker";
+        my $expected_marker = $entry eq 'old_state' ? "replacement state\n" : $state_marker;
+        is(-f $marker ? read_file($marker) : undef, $expected_marker, "$name: state bytes survive");
+
+        # Reconcile the two configs in favor of the edit, or move the
+        # replacement directory aside and restore the original directory.
+        if (-d "$replacement.displaced" && -d $f->{$entry}) {
+            rename $f->{$entry}, $replacement or die $!;
+            rename "$replacement.displaced", $f->{$entry} or die $!;
+        } elsif (-f $f->{old_config} && -f $f->{new_config}) {
+            write_file($f->{old_config}, $edited_config);
+            write_file($f->{new_config}, $edited_config);
+        }
+        my ($retry, $out, $err) = envmaker($f, '--yes', 'migrate-names');
+        ok($retry, "$name: retry succeeds after reconciliation") or diag($err, $out);
+        ok(!-e $f->{old_config} && !-e $f->{old_state} && !-e $f->{old_lock},
+            "$name: retry leaves no legacy config, state, or lock");
+        my $expected_config = $entry =~ /_config$/ ? $edited_config : $config;
+        like(-f $f->{new_config} ? read_file($f->{new_config}) : '', qr/\A\Q$expected_config\E/,
+            "$name: retry keeps the reconciled config bytes");
     }
 };
 

@@ -6,7 +6,6 @@ use Errno qw(ENOENT);
 use Fcntl qw(:mode);
 use File::Basename qw(dirname);
 use File::Path qw(make_path remove_tree);
-use File::Temp qw(tempfile);
 use IO::Handle;
 use lib File::Basename::dirname(__FILE__);
 use Envmaker::OverlayState;
@@ -82,6 +81,7 @@ my $guard = Envmaker::TargetGuard->new(
 );
 
 my $old_state = $guard->{state};
+my $old_config_dir = dirname($old_config);
 my $new_config_dir = dirname($new_config);
 
 sub entry_stat {
@@ -111,29 +111,47 @@ sub check_config_move_destination {
         or fail("Cannot install $new_config: destination directory or nearest existing parent is not a writable, searchable directory: $parent");
 }
 
+sub changed {
+    my ($path) = @_;
+    return "Migration input changed: $path. Reconcile before retrying. Earlier stack teardown may already have run";
+}
+
+sub recheck_config_move_destination {
+    eval { check_config_move_destination(); 1 } or fail(changed($new_config) . ": $@");
+}
+
 sub check_legacy_state_removal {
-    return unless -e $old_state_raw || -l $old_state_raw;
-    !-l $old_state_raw && -d $old_state_raw
+    my @entry = entry_stat($old_state_raw);
+    return \@entry unless @entry;
+    S_ISDIR($entry[2])
         or fail("Unsafe legacy state path before removal: $old_state_raw");
     my $canonical_old = abs_path($old_state_raw);
     defined $canonical_old && $canonical_old eq $old_state
         or fail("Legacy state path changed before removal: $old_state_raw");
-    my @st = stat $canonical_old;
-    @st && $st[4] == $< && $canonical_old ne '/' && $canonical_old ne $home
+    @entry = entry_stat($canonical_old);
+    @entry && S_ISDIR($entry[2]) && $entry[4] == $< && $canonical_old ne '/' && $canonical_old ne $home
         or fail("Refusing to remove legacy state path $canonical_old");
-    return $canonical_old;
+    return \@entry;
 }
 
-sub read_regular_bytes {
-    my ($file, $label) = @_;
-    !-l $file && -f $file or fail("Unsafe $label path (must be a regular file): $file");
-    open my $fh, '<', $file or fail("Cannot read $label $file: $!");
-    binmode $fh;
-    my $bytes = do { local $/; <$fh> };
-    close $fh or fail("Cannot close $label $file: $!");
-    my @st = stat $file;
-    @st or fail("Cannot stat $label $file: $!");
-    return ($bytes, S_IMODE($st[2]));
+sub check_config_before_unlink {
+    my ($plan) = @_;
+    Envmaker::TargetGuard::require_file_snapshot($new_config, $plan->{new_config}, changed($new_config));
+    my @old_dir = stat $old_config_dir;
+    my @new_dir = stat $new_config_dir;
+    Envmaker::TargetGuard::same_entry($plan->{old_dir}, \@old_dir, 0, 1)
+        or fail(changed($old_config_dir));
+    Envmaker::TargetGuard::same_entry($plan->{new_dir}, \@new_dir, 0, 1)
+        or fail(changed($new_config_dir));
+    Envmaker::TargetGuard::require_file_snapshot($old_config, $plan->{old_config}, changed($old_config));
+}
+
+sub check_old_config_dir {
+    my ($plan) = @_;
+    my @current = entry_stat($old_config_dir);
+    Envmaker::TargetGuard::same_entry($plan->{old_dir_entry}, \@current)
+        or fail(changed($old_config_dir));
+    return S_ISDIR($current[2]);
 }
 
 # Steps 2 and 3: inspect the same inputs under either lock before publishing
@@ -151,18 +169,20 @@ sub preflight {
     if (-e $new_state_raw || -l $new_state_raw) {
         fail("Conflicting new state path exists: $new_state_raw");
     }
-    check_legacy_state_removal();
-
-    my %plan = (config_action => 'none');
+    my %plan = (config_action => 'none', old_state => check_legacy_state_removal());
     if (-e $old_config || -l $old_config) {
-        my $old_config_dir = dirname($old_config);
-        @plan{qw(config_bytes config_mode)} = read_regular_bytes($old_config, 'legacy config');
+        $plan{old_config} = Envmaker::TargetGuard::file_snapshot($old_config)
+            or fail(changed($old_config));
+        $plan{old_dir_entry} = [entry_stat($old_config_dir)];
+        my @old_dir = stat $old_config_dir or fail("Cannot stat $old_config_dir: $!");
+        $plan{old_dir} = \@old_dir;
         if (lstat $new_config) {
-            my ($new_config_bytes) = read_regular_bytes($new_config, 'new config');
-            $plan{config_bytes} eq $new_config_bytes
+            $plan{new_config} = Envmaker::TargetGuard::file_snapshot($new_config)
+                or fail(changed($new_config));
+            $plan{old_config}{bytes} eq $plan{new_config}{bytes}
                 or fail("Conflicting configuration files: $old_config and $new_config have different content");
-            my @old_dir = stat $old_config_dir or fail("Cannot stat $old_config_dir: $!");
             my @new_dir = stat $new_config_dir or fail("Cannot stat $new_config_dir: $!");
+            $plan{new_dir} = \@new_dir;
             ($old_dir[0] != $new_dir[0] || $old_dir[1] != $new_dir[1])
                 or fail("Conflicting configuration paths: $old_config and $new_config name the same directory entry");
             $plan{config_action} = 'remove_duplicate_old';
@@ -253,24 +273,39 @@ if ($delete_preview) {
 
 # Step 5a: move config file (or remove identical duplicate).
 if ($config_action eq 'move') {
-    check_config_move_destination();
+    Envmaker::TargetGuard::require_file_snapshot($new_config, undef, changed($new_config));
+    recheck_config_move_destination();
     if (!-d $new_config_dir) {
         make_path($new_config_dir);
-        check_config_move_destination();
+        recheck_config_move_destination();
     }
-    my ($tfh, $tmp_config) = tempfile('.config.XXXXXX', DIR => $new_config_dir, UNLINK => 0);
-    binmode $tfh;
-    print {$tfh} $plan->{config_bytes} or fail("Cannot write $tmp_config: $!");
-    $tfh->flush && $tfh->sync or fail("Cannot sync $tmp_config: $!");
-    close $tfh or fail("Cannot close $tmp_config: $!");
-    chmod $plan->{config_mode}, $tmp_config or fail("Cannot set mode on $tmp_config: $!");
-    rename $tmp_config, $new_config or fail("Cannot install $new_config: $!");
+    my @new_dir = entry_stat($new_config_dir);
+    @new_dir && S_ISDIR($new_dir[2]) or fail(changed($new_config_dir));
+    $plan->{new_dir} = \@new_dir;
+    $plan->{new_config} = Envmaker::TargetGuard::publish_staged_file(
+        '.config.XXXXXX', $new_config_dir, $new_config, sub {
+            my ($tfh, $tmp_config) = @_;
+            my $data = $plan->{old_config}{bytes};
+            binmode $tfh;
+            print {$tfh} $data or fail("Cannot write $tmp_config: $!");
+            $tfh->flush && $tfh->sync or fail("Cannot sync $tmp_config: $!");
+            chmod S_IMODE($plan->{old_config}{stat}[2]), $tfh or fail("Cannot set mode on $tmp_config: $!");
+            my @staged = stat $tfh or fail("Cannot stat $tmp_config: $!");
+            close $tfh or fail("Cannot close $tmp_config: $!");
+            my @current_dir = entry_stat($new_config_dir);
+            Envmaker::TargetGuard::same_entry(\@new_dir, \@current_dir) or fail(changed($new_config_dir));
+            Envmaker::TargetGuard::require_file_snapshot($old_config, $plan->{old_config}, changed($old_config));
+            Envmaker::TargetGuard::require_file_snapshot($new_config, undef, changed($new_config));
+            return { stat => \@staged, bytes => $data };
+        }, sub { "Cannot install $new_config: $!" });
+    check_config_before_unlink($plan);
     unlink $old_config or fail("Cannot remove legacy config $old_config: $!");
-    rmdir dirname($old_config);
+    rmdir $old_config_dir if check_old_config_dir($plan);
     print "Moved configuration to $new_config.\n";
 } elsif ($config_action eq 'remove_duplicate_old') {
+    check_config_before_unlink($plan);
     unlink $old_config or fail("Cannot remove duplicate legacy config $old_config: $!");
-    rmdir dirname($old_config);
+    rmdir $old_config_dir if check_old_config_dir($plan);
     print "Removed duplicate legacy configuration $old_config.\n";
 }
 
@@ -279,13 +314,17 @@ if ($config_action eq 'move') {
 $guard->clear_owner_state;
 
 # Step 5c: remove old state directory.
-if (defined(my $canonical_old = check_legacy_state_removal())) {
-    remove_tree($canonical_old, { safe => 1, error => \my $err });
+my $current_state = eval { check_legacy_state_removal() };
+fail(changed($old_state_raw) . ": $@") if $@;
+if (@{$plan->{old_state}} || @$current_state) {
+    Envmaker::TargetGuard::same_entry($plan->{old_state}, $current_state)
+        or fail(changed($old_state_raw));
+    remove_tree($old_state, { safe => 1, error => \my $err });
     if (@$err) {
         my $detail = join('; ', map { my ($p, $m) = %$_; "$p: $m" } @$err);
-        fail("Cannot remove legacy state directory $canonical_old: $detail");
+        fail("Cannot remove legacy state directory $old_state: $detail");
     }
-    print "Removed legacy state directory $canonical_old.\n";
+    print "Removed legacy state directory $old_state.\n";
 }
 
 # Step 5d: remove old owner record and old lock LAST while still holding the exclusive lock.

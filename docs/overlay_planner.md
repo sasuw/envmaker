@@ -16,7 +16,11 @@ With the [ordered registry](source_registry.md) configured:
   --source personal="$HOME/dotfiles/personal" explain .config/tool/config
 ```
 
-`listdirs` reports qualified selected directories. `plan` emits one JSON
+`listdirs` reports qualified selected directories. `plan` and `explain`
+show winners and shadowed owners. For a machine-readable result, run
+`./envmaker.sh --json plan` or `./envmaker.sh --json explain .gitconfig`.
+
+In JSON mode, `plan` emits one JSON
 document describing sources, selected packages, target winners, shadowed owners,
 directory candidates, ignore policies and the matched Stow runtime. `explain`
 emits a JSON object containing `target`, `selected`, `owner` and `shadowed`.

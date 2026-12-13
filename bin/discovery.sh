@@ -175,7 +175,7 @@ find_matching_directories() {
     directories=()
 
     if [[ ! -d "$base_dir" ]]; then
-        echo "Dotfile parts directory not found: $base_dir"
+        echo "Dotfile parts directory not found: $base_dir" >&2
         return 1
     fi
 
@@ -251,10 +251,19 @@ enumerate_source_entries() {
 list_stack_directories() {
     local i
     discover_stack_packages || return 1
-    printf 'Directories found for this system (source-qualified):\n\n'
+    if [[ $JSON_MODE -eq 1 ]]; then
+        cli_result=(stack)
+    else
+        printf 'Directories found for this system (source-qualified):\n\n'
+        if [[ ${#STACK_DIRECTORY_PATHS[@]} -eq 0 ]]; then printf 'No directories selected.\n'; fi
+    fi
     i=0
     while [[ ${STACK_DIRECTORY_PATHS[i]+present} ]]; do
-        printf '    %s:%s\n' "${STACK_DIRECTORY_SOURCES[i]}" "${STACK_DIRECTORY_PATHS[i]}"
+        if [[ $JSON_MODE -eq 1 ]]; then
+            cli_result+=("${STACK_DIRECTORY_SOURCES[i]}" "${STACK_DIRECTORY_PATHS[i]}" 1)
+        else
+            printf '    %s:%s\n' "${STACK_DIRECTORY_SOURCES[i]}" "${STACK_DIRECTORY_PATHS[i]}"
+        fi
         i=$((i + 1))
     done
 }

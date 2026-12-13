@@ -3,6 +3,7 @@ use strict;
 use warnings;
 use File::Basename qw(dirname);
 use lib dirname(__FILE__);
+use Envmaker::CLIOutput qw(emit);
 use Envmaker::OverlayPlanner;
 use Envmaker::OverlayState;
 use Envmaker::StowRuntime qw(load_stow);
@@ -38,7 +39,7 @@ my $state = Envmaker::OverlayState->new(mode => $preview || $action eq 'ls' ? 'i
     runtime => $runtime, source_roots => \@roots, verbose => $ENV{DFT_OVERLAY_VERBOSE} || $ENV{DFT_OVERLAY_DEBUG});
 my $discover = sub {
     my @flags = $ENV{DFT_OVERLAY_DEBUG} ? ('--debug') : $ENV{DFT_OVERLAY_VERBOSE} ? ('--verbose') : ();
-    my ($ok, $out, $err) = Envmaker::OverlayPlanner::capture('bash', dirname(dirname(__FILE__)) . '/envmaker.sh', @flags, @selectors, 'plan');
+    my ($ok, $out, $err) = Envmaker::OverlayPlanner::capture('bash', dirname(dirname(__FILE__)) . '/envmaker.sh', '--json', @flags, @selectors, 'plan');
     print STDERR $err if length $err;
     $ok or die "Overlay discovery failed\n";
     return Envmaker::TargetGuard::json()->decode($out);
@@ -47,4 +48,4 @@ my $result = $action eq 'ls' ? $state->inspect_applied : $action eq 'delete'
     ? ($preview ? $state->preview_delete : $state->delete_applied)
     : $action eq 'migrate' ? $state->migrate($discover, $from, $preview)
     : $preview ? $state->preview($discover) : $state->apply($discover, $command);
-print Envmaker::TargetGuard::json()->encode($result), "\n";
+emit($action, $result, $preview);

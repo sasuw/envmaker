@@ -5,6 +5,7 @@ use File::Basename ();
 use lib File::Basename::dirname(__FILE__);
 use Encode qw(decode FB_CROAK);
 use JSON::PP;
+use Envmaker::CLIOutput qw(emit);
 use Envmaker::StowRuntime qw(load_stow);
 use Envmaker::OverlayPlanner qw(build_plan read_registry);
 
@@ -29,4 +30,4 @@ if ($command eq 'explain') {
                 owner => $entry ? $entry->{owner} : undef,
                 shadowed => $entry ? $entry->{shadowed} : [] };
 }
-print JSON::PP->new->canonical->utf8->encode($result), "\n";
+emit($command, $result);

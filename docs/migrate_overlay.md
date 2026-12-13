@@ -35,7 +35,8 @@ source trees, the pinned Stow installation from the
    link texts into selected packages of that source. A link with equal content,
    an absolute link or a link to another file does not qualify. A normal first
    stack apply never adopts existing links. The preview lists original link
-   texts, folded paths and the selected overlay plan as JSON.
+   texts, folded paths and the selected overlay plan. Use
+   `./envmaker.sh --json --dry-run migrate --from generic` for JSON.
 
 The precedence contract is whole-file `generic < personal`:
 
@@ -99,9 +100,10 @@ Keep `HOME` and `XDG_STATE_HOME` at their original values and inspect:
 ./envmaker.sh recover inspect
 ```
 
-The JSON shows the actual phase, last completed checkpoint, old/new receipts,
-original migration inventory, and the paths and statuses of the retained
-subprocess logs. After inspection, choose one action:
+The report shows the phase and last completed checkpoint. For the full
+journal, including old and new receipts, the original migration inventory
+and subprocess log paths and statuses, run `./envmaker.sh --json recover inspect`.
+After inspection, choose one action:
 
 ```bash
 ./envmaker.sh recover resume
@@ -151,9 +153,10 @@ edit metadata or shorten link paths.
 
 ## Inspect, delete and choose utility destinations
 
-`./envmaker.sh ls` prints JSON with the applied generation, any pending
+`./envmaker.sh ls` shows the applied generation, any pending
 operation and the recorded targets with their source-qualified owners and
-literal-link ownership. `./envmaker.sh --yes --dry-run del` previews deletion;
+literal-link ownership. Use `./envmaker.sh --json ls` for JSON.
+`./envmaker.sh --yes --dry-run del` previews deletion;
 `./envmaker.sh --yes del` or `--yes execstow delete` removes only recorded owned
 links. Deletion is refused as a whole if any recorded target was replaced.
 These commands do not rediscover packages and work with missing source

@@ -41,8 +41,8 @@ After a successful real `execstow stow`, `execstow restow`, or stack
 Envmaker updates an existing registry atomically, preserves its mode and
 other entries, and removes duplicate `envmaker.checkout` lines. If the registry
 is missing, envmaker prints an informational message. A symlink, a registry
-owned by another user, or another write failure produces a warning and leaves
-the apply's exit status intact. Preview, inspection, removal, and recovery
+owned by another user, a detected concurrent edit, or another write failure
+produces a warning and leaves the apply's exit status intact. Preview, inspection, removal, and recovery
 commands leave this key alone.
 If `migrate-names` performs a final reapply, that apply records the checkout.
 
@@ -133,8 +133,9 @@ Stack dispatch accepts `listdirs`, `plan`, `explain TARGET`, `ls`,
 `recover inspect|resume|restore` and `recover rebind-device OLD_DEVICE FILESYSTEM_UUID`.
 `stow`, `delete`, `del` and real migration retain
 confirmation; `restow` skips it. Noninteractive confirmation needs `--yes`.
-`ls` is JSON with recorded owners and an `owned` flag based on literal links
-and ancestor identity. `pending` reports unfinished operations.
+`ls` shows recorded owners and pending operations. `./envmaker.sh --json ls`
+returns those records with an `owned` flag based on literal links and
+ancestor identity. The `pending` flag reports unfinished operations.
 
 Writers accept `--source ID` (an existing registry ID, not `ID=PATH`). Shell
 rewrite utilities also accept explicit paths instead of a named source.

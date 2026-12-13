@@ -7,7 +7,6 @@ use Errno qw(ENOENT);
 use Fcntl qw(:DEFAULT :mode);
 use File::Basename qw(dirname basename);
 use File::Spec;
-use File::Temp qw(tempfile);
 use IO::Handle;
 use POSIX ();
 use Envmaker::TargetGuard;
@@ -39,11 +38,13 @@ sub secure_directory {
 sub write_json {
     my ($file, $value) = @_;
     !-l $file or fail("State file is a symlink: $file");
-    my ($fh, $temporary) = tempfile('.atomic.XXXXXX', DIR => dirname($file), UNLINK => 0);
-    print {$fh} json()->encode($value), "\n" or fail("Cannot write $temporary");
-    $fh->flush && $fh->sync or fail("Cannot sync $temporary");
-    close $fh or fail("Cannot close $temporary");
-    rename($temporary, $file) or fail("Cannot publish $file: $!");
+    return Envmaker::TargetGuard::publish_staged_file('.atomic.XXXXXX', dirname($file), $file, sub {
+        my ($fh, $temporary) = @_;
+        print {$fh} json()->encode($value), "\n" or fail("Cannot write $temporary");
+        $fh->flush && $fh->sync or fail("Cannot sync $temporary");
+        close $fh or fail("Cannot close $temporary");
+        return 1;
+    }, sub { "Cannot publish $file: $!" });
 }
 sub identifier {
     open my $random, '<', '/dev/urandom' or fail('Cannot open random identifier source');

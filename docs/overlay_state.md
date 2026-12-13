@@ -171,6 +171,9 @@ published by atomic rename. The pending record is archived as `completed.json`
 and the ownership marker's intent is cleared. Ordinary file content stays live
 by design. Files are synced before metadata rename; Stow itself is not a
 filesystem transaction, and this is not a general power-loss/ACID guarantee.
+When an overlay metadata or ownership record write fails before publication,
+envmaker removes that write's staging file. Termination by HUP, INT, or TERM
+during staging also removes the staging file and preserves the signal status.
 
 An unchanged selected target/owner/type/mode/link map and verified links is a
 link no-op. Verification can refresh directory identities in `applied.json`
@@ -197,7 +200,9 @@ state directory; a mismatch fails with the actual owning location.
 ./envmaker.sh recover restore
 ```
 
-`inspect` is read-only and prints the recorded operation as JSON. It can read
+`inspect` is read-only and shows the pending operation and its last completed
+checkpoint. `./envmaker.sh --json recover inspect` prints the full journal
+as JSON. Inspection can read
 the durable intent when pending publication never completed, or the completed
 record when publication succeeded but ownership-marker finalization did not.
 It does not need a Stow installation or source discovery. When the lock file

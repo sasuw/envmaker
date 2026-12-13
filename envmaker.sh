@@ -8,8 +8,8 @@ last_lineno=0
 function handle_error {
     local retval=$?
     local line=${last_lineno:-$1}
-    echo "Failed at $line: $BASH_COMMAND"
-    echo "Trace: " "$@"
+    echo "Failed at $line: $BASH_COMMAND" >&2
+    echo "Trace: " "$@" >&2
     exit $retval
 }
 if (( ${BASH_VERSION%%.*} <= 3 )) || [[ ${BASH_VERSION%.*} = 4.0 ]]; then
@@ -18,6 +18,8 @@ fi
 trap 'handle_error $LINENO ${BASH_LINENO[@]}' ERR
 
 ENVMAKER_TEMP_FILES=()
+ENVMAKER_ALLOCATING_TEMP_FILE=0
+ENVMAKER_PENDING_SIGNAL_STATUS=0
 
 cleanup_temp_files() {
     local tmp_file
@@ -37,6 +39,10 @@ cleanup_temp_files() {
 handle_termination_signal() {
     local sig_rc=$1
 
+    if ((ENVMAKER_ALLOCATING_TEMP_FILE)); then
+        ENVMAKER_PENDING_SIGNAL_STATUS=$sig_rc
+        return 0
+    fi
     trap - ERR
     exit "$sig_rc"
 }
@@ -51,11 +57,23 @@ create_temp_file() {
     local tmp_file
     local rc=0
 
-    tmp_file=$(mktemp) || rc=$?
+    # Keep the allocator alive through pathname capture, then register the
+    # exact path before the parent honors a pending termination signal.
+    ENVMAKER_ALLOCATING_TEMP_FILE=1
+    tmp_file=$(
+        trap '' HUP INT TERM
+        exec mktemp
+    ) || rc=$?
+    if [[ $rc -eq 0 ]]; then
+        ENVMAKER_TEMP_FILES+=("$tmp_file")
+    fi
+    ENVMAKER_ALLOCATING_TEMP_FILE=0
+    if ((ENVMAKER_PENDING_SIGNAL_STATUS)); then
+        handle_termination_signal "$ENVMAKER_PENDING_SIGNAL_STATUS"
+    fi
     if [[ $rc -ne 0 ]]; then
         return "$rc"
     fi
-    ENVMAKER_TEMP_FILES+=("$tmp_file")
     printf -v "$result_var" '%s' "$tmp_file"
 }
 
@@ -82,7 +100,7 @@ release_temp_file() {
 
 usage() {
     cat <<'EOF'
-Usage: ./envmaker.sh [--debug|-d] [--verbose|-v] [--dry-run|-n] [--yes|-y|--batch|-b] [--dotfiles-dir PATH | --source ID=PATH ...] <function> [args...]
+Usage: ./envmaker.sh [--json] [--debug|-d] [--verbose|-v] [--dry-run|-n] [--yes|-y|--batch|-b] [--dotfiles-dir PATH | --source ID=PATH ...] <function> [args...]
 
 Dotfiles directory:
   Read from $XDG_CONFIG_HOME/envmaker/config, or
@@ -94,6 +112,7 @@ Dotfiles directory:
 Options:
   --yes, -y, --batch, -b  Skip interactive confirmation prompts
   --dry-run, -n           Simulate actions without making changes
+  --json                  Print one JSON result on stdout instead of text
   --debug, -d             Enable debug output
   --verbose, -v           Show discovery/processing output (rule matches,
                           package list, stow invocations) that normal mode
@@ -106,8 +125,8 @@ Options:
 Functions:
   init PATH                 Initialize a fresh dotfiles Git repository
   listdirs
-  plan                      Read-only stack winner plan (JSON)
-  explain TARGET            Selected/shadowed stack owners (JSON)
+  plan                      Read-only stack winner plan
+  explain TARGET            Selected/shadowed stack owners
   execstow stow|restow|delete
   del
   migrate --from SOURCE_ID   Migrate exact direct/folded links; preview with -n
@@ -125,15 +144,16 @@ init_repo() {
     local template_dir="${script_dir}/templates/dotfiles"
     local dependency
     local part
+    local usage='Usage: ./envmaker.sh [--json] [--dry-run|-n] init PATH'
 
     if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
-        printf '%s\n' 'Usage: ./envmaker.sh [--dry-run|-n] init PATH' \
+        printf '%s\n' "$usage" \
             'Create common/, parts/, rules/, and setup documentation in a new or empty Git repository.' \
             'Existing destinations may contain only .git. No home links or configuration are changed.'
         return 0
     fi
     if [[ $# -ne 1 || -z "$1" || "$1" == -* || -n "$DOTFILES_DIR_ARG" ]]; then
-        printf '%s\n' 'Usage: ./envmaker.sh [--dry-run|-n] init PATH (use PATH instead of --dotfiles-dir)' >&2
+        printf '%s\n' "$usage (use PATH instead of --dotfiles-dir)" >&2
         return 1
     fi
     for dependency in git find mkdir cp; do
@@ -165,7 +185,11 @@ init_repo() {
         fi
     fi
     if [[ $DRY_RUN -eq 1 ]]; then
-        printf 'Would initialize dotfiles repository at %s (common/, parts/, rules/, README.md, docs/getting_started.md).\n' "$destination"
+        if [[ $JSON_MODE -eq 1 ]]; then
+            cli_result=("$destination")
+        else
+            printf 'Would initialize dotfiles repository at %s (common/, parts/, rules/, README.md, docs/getting_started.md).\n' "$destination"
+        fi
         return 0
     fi
 
@@ -181,7 +205,11 @@ init_repo() {
             return 1
         fi
     fi
-    printf 'Initialized dotfiles repository at %s\n' "$destination"
+    if [[ $JSON_MODE -eq 1 ]]; then
+        cli_result=("$destination")
+    else
+        printf 'Initialized dotfiles repository at %s\n' "$destination"
+    fi
 }
 
 debugEcho() {
@@ -260,8 +288,8 @@ configure_dotfile_dir() {
         configured_dir="$dotfiles_dir_arg"
     else
         if ! configured_dir=$(read_dotfiles_dir_from_config "$config_file"); then
-            echo "Dotfiles directory is not configured."
-            echo "Create $config_file with dotfiles_dir=/path/to/dotfiles, or pass --dotfiles-dir PATH."
+            echo "Dotfiles directory is not configured." >&2
+            echo "Create $config_file with dotfiles_dir=/path/to/dotfiles, or pass --dotfiles-dir PATH." >&2
             exit 1
         fi
     fi
@@ -270,8 +298,8 @@ configure_dotfile_dir() {
     set_expanded_home_path "$configured_dir"
     configured_dir=$expanded_home_path
     if [[ -z "$configured_dir" ]]; then
-        echo "Dotfiles directory is empty."
-        echo "Set dotfiles_dir in $config_file, or pass --dotfiles-dir PATH."
+        echo "Dotfiles directory is empty." >&2
+        echo "Set dotfiles_dir in $config_file, or pass --dotfiles-dir PATH." >&2
         exit 1
     fi
 
@@ -338,14 +366,19 @@ remove_stowed_links() {
     perl "${script_dir}/bin/legacy_links.pl" unlink "$HOME" "$1"
 }
 
-# Prints the paths of a record file, one per line; sets stowed_link_count.
+# Reads paths from the scanned records for display or JSON serialization.
 print_stowed_link_paths() {
     local link_path _
     stowed_link_count=0
     # Fields: identity, path, relative path, link text; only the path is shown.
     while IFS= read -r -d '' _ && IFS= read -r -d '' link_path &&
         IFS= read -r -d '' _ && IFS= read -r -d '' _; do
-        printf '%s\n' "$link_path"
+        if [[ $JSON_MODE -eq 1 ]]; then
+            cli_result+=("$link_path")
+        fi
+        if [[ $JSON_MODE -eq 0 || "${2:-}" == remove ]]; then
+            printf '%s\n' "$link_path"
+        fi
         stowed_link_count=$((stowed_link_count + 1))
     done < "$1"
 }
@@ -536,6 +569,7 @@ report_link_changes() {
 DEBUG_MODE=0
 VERBOSE_MODE=0
 DRY_RUN=0
+JSON_MODE=0
 ASSUME_YES="${ASSUME_YES:-0}"
 ORIGINAL_ARGS=("$@")
 DOTFILES_DIR_ARG=""
@@ -554,6 +588,10 @@ while (($# > 0)); do
             ;;
         --dry-run|-n)
             DRY_RUN=1
+            shift
+            ;;
+        --json)
+            JSON_MODE=1
             shift
             ;;
         --yes|-y|--batch|-b)
@@ -577,8 +615,8 @@ while (($# > 0)); do
             DOTFILES_DIR_GIVEN=1
             shift
             if (($# == 0)); then
-                echo "Missing value for --dotfiles-dir"
-                usage
+                echo "Missing value for --dotfiles-dir" >&2
+                usage >&2
                 exit 1
             fi
             DOTFILES_DIR_ARG="$1"
@@ -598,8 +636,8 @@ while (($# > 0)); do
             break
             ;;
         -*)
-            echo "Unknown option: $1"
-            usage
+            echo "Unknown option: $1" >&2
+            usage >&2
             exit 1
             ;;
         *)
@@ -622,15 +660,49 @@ announce_modes() {
 if [[ "${1:-}" == plan || "${1:-}" == explain || "${1:-}" == recover || "${1:-}" == migrate || "${1:-}" == ls ]]; then
     announce_modes >&2
 elif [[ "${1:-}" != execstow && "${1:-}" != del ]]; then
-    announce_modes
+    if [[ $JSON_MODE -eq 1 ]]; then announce_modes >&2; else announce_modes; fi
 fi
 
 if (($# == 0)); then
-    usage
+    usage >&2
     exit 1
 fi
 
 script_dir=$(CDPATH='' cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+
+# Shell commands put result fields in cli_result. In JSON mode, progress and
+# external command output go to stderr, and only the encoder writes to stdout.
+run_shell_output() {
+    local command_name=$1 handler=$2 rc
+    shift 2
+    if [[ $JSON_MODE -eq 0 ]] ||
+        [[ ( "$command_name" == init || "$command_name" == migrate-names ) &&
+            $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+        "$handler" "$@"
+        return $?
+    fi
+    if ! command -v perl >/dev/null 2>&1; then
+        printf 'envmaker.sh: --json requires Perl\n' >&2
+        return 1
+    fi
+    local cli_result=()
+    "$handler" "$@" >&2
+    rc=$?
+    [[ $rc -eq 0 ]] || return "$rc"
+    # Keep path records in the pipe so large inventories do not hit ARG_MAX.
+    {
+        if [[ ${#cli_result[@]} -gt 0 ]]; then
+            printf '%s\0' "${cli_result[@]}"
+        fi
+    } | perl -I "${script_dir}/bin" -MEnvmaker::CLIOutput -e 'Envmaker::CLIOutput::shell_result()' -- "$command_name" "$DRY_RUN"
+}
+
+# Internal overlay helpers default to JSON for callers outside this CLI.
+run_overlay_output() {
+    local format=text
+    [[ $JSON_MODE -eq 0 ]] || format=json
+    DFT_CLI_OUTPUT="$format" "$@"
+}
 
 if [[ "$1" == init ]]; then
     if [[ ${#SOURCE_ARGS[@]} -gt 0 ]]; then
@@ -638,7 +710,7 @@ if [[ "$1" == init ]]; then
         exit 1
     fi
     shift
-    init_repo "$@"
+    run_shell_output init init_repo "$@"
     exit $?
 fi
 
@@ -652,13 +724,13 @@ if [[ "$1" == recover ]]; then
     recovery_rc=0
     if [[ "${1:-}" == rebind-device ]]; then
         shift
-        perl "${script_dir}/bin/overlay_recover.pl" - - rebind-device "$DRY_RUN" "$@" || recovery_rc=$?
+        run_overlay_output perl "${script_dir}/bin/overlay_recover.pl" - - rebind-device "$DRY_RUN" "$@" || recovery_rc=$?
     elif [[ "${1:-}" == inspect || "${1:-}" == --help || "${1:-}" == -h || $# -eq 0 ]]; then
-        perl "${script_dir}/bin/overlay_recover.pl" - - "$@" || recovery_rc=$?
+        run_overlay_output perl "${script_dir}/bin/overlay_recover.pl" - - "$@" || recovery_rc=$?
     else
         source "${script_dir}/bin/source_registry.sh"
         source "${script_dir}/bin/stow_bridge.sh"
-        dft_stow_run "/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow" overlay_recover.pl "$@" || recovery_rc=$?
+        run_overlay_output dft_stow_run "/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow" overlay_recover.pl "$@" || recovery_rc=$?
     fi
     exit "$recovery_rc"
 fi
@@ -684,17 +756,17 @@ migrate_names() {
     local stow_exec="/opt/stow-${STOW_VERSION:-2.4.1}/bin/stow"
     local rc=0
     local reapply_args=() source_arg
+    local usage='Usage: ./envmaker.sh [--json] [--dry-run|-n] [--yes|-y|--batch|-b] [--dotfiles-dir PATH | --source ID=PATH ...] migrate-names'
 
     if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
-        printf '%s\n' \
-            'Usage: ./envmaker.sh [--dry-run|-n] [--yes|-y|--batch|-b] [--dotfiles-dir PATH | --source ID=PATH ...] migrate-names' \
+        printf '%s\n' "$usage" \
             'Migrate legacy dotfiletracker configuration, state, lock, and ownership files to envmaker names.' \
             'In stack mode, removes links owned by the legacy generation before reapplying under envmaker names.' \
             'Refuses on a held legacy lock, an unfinished legacy operation, or conflicting old/new paths.'
         return 0
     fi
     if [[ $# -ne 0 ]]; then
-        printf 'Usage: ./envmaker.sh [--dry-run|-n] [--yes|-y|--batch|-b] migrate-names\n' >&2
+        printf '%s\n' "$usage" >&2
         return 1
     fi
 
@@ -705,7 +777,11 @@ migrate_names() {
         fi
     done
     if [[ $has_old -eq 0 ]]; then
-        printf 'No legacy dotfiletracker paths found; nothing to migrate.\n'
+        if [[ $JSON_MODE -eq 1 ]]; then
+            cli_result=(1 0 0)
+        else
+            printf 'No legacy dotfiletracker paths found; nothing to migrate.\n'
+        fi
         return 0
     fi
 
@@ -790,6 +866,11 @@ migrate_names() {
             return "$rc"
         fi
     fi
+    if [[ $JSON_MODE -eq 1 ]]; then
+        local noop=0
+        [[ $DRY_RUN -eq 1 || $migrated -eq 1 ]] || noop=1
+        cli_result=("$noop" "$migrated" "$reapply")
+    fi
 }
 
 # Print the single stderr hint for a failed final reapply after the name
@@ -810,7 +891,7 @@ migrate_names_reapply_hint() {
 if [[ "$1" == migrate-names ]]; then
     shift
     rc=0
-    migrate_names "$@" || rc=$?
+    run_shell_output migrate-names migrate_names "$@" || rc=$?
     exit "$rc"
 fi
 
@@ -836,7 +917,7 @@ stack_command() {
     case "$1" in
         ls)
             [[ $# -eq 1 ]] || { printf 'Usage: ls\n' >&2; return 1; }
-            perl "${script_dir}/bin/overlay_command.pl" - - ls 1 - -
+            run_overlay_output perl "${script_dir}/bin/overlay_command.pl" - - ls 1 - -
             ;;
         del|execstow)
             local action=delete stowcmd=delete
@@ -851,14 +932,14 @@ stack_command() {
             else
                 [[ $# -eq 1 ]] || { printf 'Usage: del\n' >&2; return 1; }
             fi
-            [[ "$stowcmd" == restow ]] || confirm_continue
-            dft_overlay_command "$action" "$DRY_RUN" "$stowcmd" -
+            [[ "$stowcmd" == restow ]] || confirm_continue >&2
+            run_overlay_output dft_overlay_command "$action" "$DRY_RUN" "$stowcmd" -
             register_applied_checkout "$stowcmd"
             ;;
         migrate)
             [[ $# -eq 3 && "$2" == --from && -n "$3" ]] || { printf 'Usage: migrate --from SOURCE_ID\n' >&2; return 1; }
-            [[ $DRY_RUN -eq 1 ]] || confirm_continue
-            dft_overlay_command migrate "$DRY_RUN" stow "$3"
+            [[ $DRY_RUN -eq 1 ]] || confirm_continue >&2
+            run_overlay_output dft_overlay_command migrate "$DRY_RUN" stow "$3"
             register_applied_checkout stow
             ;;
         *) dft_require_legacy; return 1 ;;
@@ -884,11 +965,11 @@ if [[ "$DFT_MODE" == stack ]]; then
     # Public stack commands only; internal legacy helpers cannot be dispatched.
     if [[ "$1" == listdirs ]]; then
         [[ $# -eq 1 ]] || { printf 'Usage: listdirs\n' >&2; exit 1; }
-        list_stack_directories
+        run_shell_output listdirs list_stack_directories
         exit $?
     fi
     if [[ "$1" == plan || "$1" == explain ]]; then
-        if dft_overlay_plan "$@"; then
+        if run_overlay_output dft_overlay_plan "$@"; then
             exit 0
         else
             exit $?
@@ -920,8 +1001,8 @@ function del(){
 	local rc=0
 
 	scan_stowed_links
-	echo -e "Links to remove:\n"
-	print_stowed_link_paths "$stowed_link_records"
+	printf 'Links to remove:\n\n'
+	print_stowed_link_paths "$stowed_link_records" remove
 	echo ""
 	if [[ $stowed_link_count -eq 0 ]]; then
 		echo "No links managed by ${dotfile_dir} were found."
@@ -940,21 +1021,31 @@ function del(){
 declare -a directories=()
 
 function listdirs(){
+	local dir available
 	require_dotfile_dir
 	find_matching_directories "$dotfile_parts_dir" || return 1
-    echo -e "Directories found for this system:\n"
-    for dir in "${directories[@]}"; do
-	    if [ -d "$dir" ]; then
-	        echo -e "\t${dir}"
-	    else
-	        echo -e "\t(cannot process directory $dir as it does not exist)"
-	    fi
+	if [[ $JSON_MODE -eq 1 ]]; then
+		cli_result=(legacy)
+	else
+		printf 'Directories found for this system:\n\n'
+		if [[ ${#directories[@]} -eq 0 ]]; then printf 'No directories selected.\n'; fi
+	fi
+	for dir in "${directories[@]}"; do
+		if [[ $JSON_MODE -eq 1 ]]; then
+			available=0
+			[[ ! -d "$dir" ]] || available=1
+			cli_result+=("" "$dir" "$available")
+		elif [[ -d "$dir" ]]; then
+			printf '\t%s\n' "$dir"
+		else
+			printf '\t(cannot process directory %s as it does not exist)\n' "$dir"
+		fi
 	done
 }
 
 #stows links from common and parts
 function execstow(){
-	local stowcmd=$1 #stow, delete or restow
+	local stowcmd=${1:-} #stow, delete or restow
 	local dry_run_info_string="(but we are in dry-run mode)"
 	local dirs_to_process_file=""
 	local dir
@@ -990,12 +1081,12 @@ function execstow(){
 	local changed_after
 
 	if [ -z "$stowcmd" ]; then
-		echo "You need to specify the stow command: e.g. stow, delete or restow"
+		echo "You need to specify the stow command: e.g. stow, delete or restow" >&2
 		exit 1
 	fi
 
 	if [[ "$stowcmd" != "stow" && "$stowcmd" != "restow" && "$stowcmd" != "delete" ]]; then
-		echo "Unsupported stow command: $stowcmd"
+		echo "Unsupported stow command: $stowcmd" >&2
 		exit 1
 	fi
 
@@ -1100,7 +1191,7 @@ function execstow(){
 		stow_version="${STOW_VERSION:-2.4.1}"
 		stow_exec="/opt/stow-$stow_version/bin/stow"
 		if [[ ! -x "$stow_exec" ]]; then
-			echo "Stow executable not found or not executable: $stow_exec"
+			echo "Stow executable not found or not executable: $stow_exec" >&2
 			exit 1
 		fi
 
@@ -1130,9 +1221,8 @@ function execstow(){
 			echo "Skipping Stow simulation because dry-run keeps conflicting files and folded directory symlinks in place; a real run resolves them first. The conflict check already covered this part."
 		else
 			# Real-change reporting: diff link state before and
-			# after Stow. Skipped in dry-run (nothing changes on disk) and in
-			# debug mode (Stow's own --verbose=1 trace already shows it).
-			if [[ $DRY_RUN -eq 0 && $DEBUG_MODE -eq 0 ]]; then
+			# after Stow. Debug text uses Stow's trace. JSON still needs the counts.
+			if [[ $DRY_RUN -eq 0 && ( $DEBUG_MODE -eq 0 || $JSON_MODE -eq 1 ) ]]; then
 				before_link_states_file=""
 				after_link_states_file=""
 				create_temp_file before_link_states_file
@@ -1140,7 +1230,7 @@ function execstow(){
 			fi
 			stow_status=0
 			"$stow_exec" "${stow_args[@]}" || stow_status=$?
-			if [[ $DRY_RUN -eq 0 && $DEBUG_MODE -eq 0 ]]; then
+			if [[ $DRY_RUN -eq 0 && ( $DEBUG_MODE -eq 0 || $JSON_MODE -eq 1 ) ]]; then
 				create_temp_file after_link_states_file
 				snapshot_link_states "$after_link_states_file" "${packages[@]}"
 				report_link_changes "$before_link_states_file" "$after_link_states_file" "$stowcmd"
@@ -1202,7 +1292,14 @@ function execstow(){
 	if [[ $DRY_RUN -eq 0 && $changed_file_count -gt 0 ]]; then
 		changed_note=" (${changed_file_count} changed)"
 	fi
-	echo "${summary_verb} ${processed_file_count} file(s) in ${processed_package_count} package(s) across ${processed_dir_count} ${summary_dir_word}${changed_note}."
+	if [[ $JSON_MODE -eq 1 ]]; then
+		cli_result=("$stowcmd" "$processed_dir_count" "$processed_package_count" "$processed_file_count" "$changed_file_count")
+	else
+		echo "${summary_verb} ${processed_file_count} file(s) in ${processed_package_count} package(s) across ${processed_dir_count} ${summary_dir_word}${changed_note}."
+		if [[ $DRY_RUN -eq 0 && $DEBUG_MODE -eq 0 && $changed_file_count -eq 0 ]]; then
+			printf 'No managed links changed.\n'
+		fi
+	fi
 
 	run_post_stow_hooks "$stowcmd"
 }
@@ -1250,8 +1347,11 @@ function run_post_stow_hooks(){
 #lists stowed links in $HOME
 function ls(){
 	scan_stowed_links
-	echo -e "Symlinks to dotfiles:\n"
+	if [[ $JSON_MODE -eq 0 ]]; then printf 'Symlinks to dotfiles:\n\n'; fi
 	print_stowed_link_paths "$stowed_link_records"
+	if [[ $JSON_MODE -eq 0 && $stowed_link_count -eq 0 ]]; then
+		printf 'No links managed by %s were found.\n' "$dotfile_dir"
+	fi
 }
 
 # Extract the function name from the first argument
@@ -1264,16 +1364,16 @@ shift
 case "$function_name" in
     execstow|del)
         dft_guard_legacy_entry "$DRY_RUN" "${script_dir}/envmaker.sh" "${ORIGINAL_ARGS[@]}"
-        announce_modes
-        "$function_name" "$@"
+        if [[ $JSON_MODE -eq 1 ]]; then announce_modes >&2; else announce_modes; fi
+        run_shell_output "$function_name" "$function_name" "$@"
         if [[ "$function_name" == execstow ]]; then
             register_applied_checkout "$1"
         fi
         ;;
-    listdirs|ls) "$function_name" "$@" ;;
+    listdirs|ls) run_shell_output "$function_name" "$function_name" "$@" ;;
     *)
-        echo "Error: Function '$function_name' not found"
-        usage
+        echo "Error: Function '$function_name' not found" >&2
+        usage >&2
         exit 1
         ;;
 esac

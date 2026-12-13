@@ -137,7 +137,7 @@ if ($action eq 'apply' || $action eq 'migrate') {
 my $state = Envmaker::OverlayState->new(runtime => $runtime, inject => $inject, source_roots => \@roots,
     mode => $action =~ /preview|^ls$/ ? 'inspect' : 'stack');
 my $discover = sub {
-    my ($ok, $out, $err) = Envmaker::OverlayPlanner::capture('bash', "$repo/envmaker.sh", 'plan');
+    my ($ok, $out, $err) = Envmaker::OverlayPlanner::capture('bash', "$repo/envmaker.sh", '--json', 'plan');
     $ok or die $err;
     return Envmaker::TargetGuard::json()->decode($out);
 };

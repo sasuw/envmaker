@@ -303,15 +303,18 @@ again. Each repository keeps its own rules and hooks.
 For a home directory that has no envmaker links yet:
 
 ```bash
-bash "$envmaker" plan                          # which repository wins each file (JSON)
+bash "$envmaker" plan                         # which repository wins each file
 bash "$envmaker" --dry-run execstow restow     # preview
 bash "$envmaker" execstow restow               # apply
-bash "$envmaker" explain .gitconfig            # who provides this file, who is hidden (JSON)
-bash "$envmaker" ls                            # recorded links and their owners (JSON)
+bash "$envmaker" explain .gitconfig           # winner and shadowed owners for this file
+bash "$envmaker" ls                           # recorded links and their owners
 bash "$envmaker" listdirs                      # selected directories as ID:PATH
 ```
 
 A repeated `--source ID=PATH` option replaces the configured list for one run.
+For scripts, pass `--json` before the command, for example
+`bash "$envmaker" --json plan`. Successful operations write one JSON result
+to stdout. Prompts and diagnostics go to stderr in JSON mode.
 
 Stack mode is stricter than single-repository mode. It refuses to touch files
 it does not manage, links that point elsewhere, and managed links that someone

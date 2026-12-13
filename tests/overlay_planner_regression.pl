@@ -82,7 +82,7 @@ sub command_ok {
 }
 sub get_plan {
     my ($fixture) = @_;
-    my $bytes = command_ok($fixture, 'bash', "$repo/envmaker.sh", 'plan');
+    my $bytes = command_ok($fixture, 'bash', "$repo/envmaker.sh", '--json', 'plan');
     return JSON::PP->new->utf8->decode($bytes);
 }
 sub rejected {
@@ -220,7 +220,7 @@ subtest 'Git ignore selection is source-local and precedes overlay ownership' =>
     write_file("$lower/empty", 'generic');
 
     my $personal = JSON::PP->new->utf8->decode(command_ok($f, 'bash', "$repo/envmaker.sh",
-        '--source', "personal=$f->{personal}", 'plan'));
+        '--json', '--source', "personal=$f->{personal}", 'plan'));
     my @expected = sort qw(plain README.md nested/keep.pyc __pycache__/tracked.pyc tracked.pyc);
     is_deeply([map { $_->{target} } @{$personal->{targets}}], \@expected,
         'single-source CLI keeps tracked and negated entries subject to the local Stow policy');
@@ -394,17 +394,17 @@ subtest 'source priority order, explicit removal and rule execution once' => sub
     write_file("$f->{generic}/common/z/.setting", 'lower');
     write_file("$f->{personal}/common/a/.setting", 'upper');
     my $reversed = JSON::PP->new->utf8->decode(command_ok($f, 'bash', "$repo/envmaker.sh",
-        '--source', "personal=$f->{personal}", '--source', "generic=$f->{generic}", 'plan'));
+        '--json', '--source', "personal=$f->{personal}", '--source', "generic=$f->{generic}", 'plan'));
     is($reversed->{targets}[0]{owner}{source_id}, 'generic', 'CLI order controls priority');
     my $removed = JSON::PP->new->utf8->decode(command_ok($f, 'bash', "$repo/envmaker.sh",
-        '--source', "generic=$f->{generic}", 'plan'));
+        '--json', '--source', "generic=$f->{generic}", 'plan'));
     is($removed->{targets}[0]{owner}{source_id}, 'generic', 'explicit source removal changes candidate membership');
     is_deeply($removed->{targets}[0]{shadowed}, [], 'removed source is absent from shadow inventory');
     my $third = "$f->{root}/third";
     make_path("$third/parts");
     write_file("$third/common/another/.setting", 'last');
     my $three = JSON::PP->new->utf8->decode(command_ok($f, 'bash', "$repo/envmaker.sh",
-        '--source', "generic=$f->{generic}", '--source', "personal=$f->{personal}",
+        '--json', '--source', "generic=$f->{generic}", '--source', "personal=$f->{personal}",
         '--source', "third=$third", 'plan'));
     is($three->{targets}[0]{owner}{source_id}, 'third', 'third source wins');
     is_deeply([map { $_->{source_id} } @{$three->{targets}[0]{shadowed}}],
@@ -475,16 +475,22 @@ subtest 'explain, determinism and no persistent planning state' => sub {
     my $f = fixture();
     write_file("$f->{generic}/common/a/.setting", 'not in explanation');
     write_file("$f->{personal}/common/b/.setting", 'secret not in explanation');
-    my $first = command_ok($f, 'bash', "$repo/envmaker.sh", 'plan');
-    is(command_ok($f, 'bash', "$repo/envmaker.sh", 'plan'), $first, 'same inputs produce byte-identical JSON');
+    my $first = command_ok($f, 'bash', "$repo/envmaker.sh", '--json', 'plan');
+    is(command_ok($f, 'bash', "$repo/envmaker.sh", '--json', 'plan'), $first, 'same inputs produce byte-identical JSON');
     unlike($first, qr/secret not in explanation|not in explanation/, 'plan does not report file contents');
-    my $verbose = command_ok($f, 'bash', "$repo/envmaker.sh", '--debug', '--dry-run', 'plan');
+    my $verbose = command_ok($f, 'bash', "$repo/envmaker.sh", '--json', '--debug', '--dry-run', 'plan');
     is($verbose, $first, 'debug/dry-run diagnostics do not contaminate JSON output');
-    my $explanation = JSON::PP->new->utf8->decode(command_ok($f, 'bash', "$repo/envmaker.sh", 'explain', '.setting'));
+    my $explanation = JSON::PP->new->utf8->decode(command_ok($f, 'bash', "$repo/envmaker.sh", '--json', 'explain', '.setting'));
     is($explanation->{owner}{source_id}, 'personal', 'explain gives winner');
     is($explanation->{shadowed}[0]{source_id}, 'generic', 'explain gives shadowed lower');
-    my $absent = JSON::PP->new->utf8->decode(command_ok($f, 'bash', "$repo/envmaker.sh", 'explain', '.absent'));
+    my $absent = JSON::PP->new->utf8->decode(command_ok($f, 'bash', "$repo/envmaker.sh", '--json', 'explain', '.absent'));
     ok(!$absent->{selected} && !defined $absent->{owner}, 'unselected target reported explicitly');
+    for my $command (['plan'], ['explain', '.setting']) {
+        my $description = command_ok($f, 'bash', "$repo/envmaker.sh", @$command);
+        like($description, qr/"\.setting" <- personal .*\n  Shadowed: generic /, "$command->[0] defaults to a text winner and shadowed owner");
+    }
+    like(command_ok($f, 'bash', "$repo/envmaker.sh", 'explain', '.absent'),
+        qr/No owner selected for "\.absent"/, 'text explains an unselected target');
     for my $target ('', '../escape', '/absolute', 'a//b', './a', 'a/') {
         rejected($f, qr/normalized home-relative target/, 'explain', $target);
     }

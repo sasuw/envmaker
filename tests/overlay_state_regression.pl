@@ -65,7 +65,7 @@ sub apply_ok {
 }
 sub recover_ok {
     my ($f, $action) = @_;
-    my ($ok, $out, $err) = run($f, 'bash', "$repo/envmaker.sh", 'recover', $action);
+    my ($ok, $out, $err) = run($f, 'bash', "$repo/envmaker.sh", '--json', 'recover', $action);
     ok($ok, "recovery $action succeeds") or diag($err, $out);
     return $out;
 }
@@ -75,6 +75,87 @@ sub case_test {
     return if @ARGV && !grep { $_ eq $name } @ARGV;
     subtest($name, $callback);
 }
+
+case_test 'state and owner staging cleanup preserves write failures and signal status' => sub {
+    my %signal_number = (HUP => POSIX::SIGHUP(), INT => POSIX::SIGINT(), TERM => POSIX::SIGTERM());
+    my $probe = <<'PERL';
+use Envmaker::OverlayState;
+my ($writer, $destination, $fault) = @ARGV;
+$SIG{TERM} = sub { print STDERR "Caller handled $_[0]\n" } if $fault eq 'handler';
+$SIG{TERM} = 'IGNORE' if $fault eq 'ignore';
+$SIG{TERM} = sub { exit 37 } if $fault eq 'exit';
+my $record = $fault eq 'encode' ? { unsupported => sub {} } : { sample => 1 };
+if ($writer eq 'state') {
+    Envmaker::OverlayState::write_json($destination, $record);
+} else {
+    my $owner = bless {
+        home => $ENV{HOME}, owner_path => $destination, record => $record,
+        legacy_names => $writer eq 'legacy-owner',
+    }, 'Envmaker::TargetGuard';
+    $owner->_save;
+}
+PERL
+    for my $writer (qw(state owner legacy-owner)) {
+        for my $fault (qw(write sync child-status rename encode HUP INT TERM handler ignore exit)) {
+            my $f = fixture();
+            my $dir = $writer eq 'state' ? $f->{state} : $f->{home};
+            my $basename = $writer eq 'state' ? 'state.json'
+                : $writer eq 'owner' ? '.envmaker-owner.json' : '.dotfiletracker-owner.json';
+            my $prefix = $writer eq 'state' ? '.atomic' : substr($basename, 0, -5);
+            my $destination = "$dir/$basename";
+            my $temporary_dir = "$f->{base}/tmp";
+            my $sentinel = "$dir/$prefix.sentinel";
+            write_file($sentinel, "unrelated staging name\n");
+            write_file("$temporary_dir/sentinel", "unrelated temporary file\n");
+            make_path($destination) if $writer eq 'state' && $fault eq 'rename';
+            local $f->{env}{TMPDIR} = $temporary_dir;
+            local $f->{env}{LC_ALL} = 'C';
+            local $f->{env}{STAGING_FAULT} = $fault;
+            local $f->{env}{STAGING_DESTINATION} = $destination;
+
+            my (undef, undef, $err) = run($f, $perl, "-I$repo/bin", "-I$repo/tests",
+                '-MStagingFault', '-e', $probe, $writer, $destination, $fault);
+            my $wait = $?;
+            my $label = "$writer $fault";
+            if (exists $signal_number{$fault}) {
+                is($wait, $signal_number{$fault}, "$label: raw wait status reports the original signal");
+                is($err, "Signal at staged rename\n", "$label: signal delivered before rename");
+            } elsif ($fault eq 'handler' || $fault eq 'ignore' || $fault eq 'exit') {
+                is($wait, $fault eq 'exit' ? 37 << 8 : 0, "$label: caller disposition determines exit");
+                is($err, "Signal at staged rename\n" . ($fault eq 'handler' ? "Caller handled TERM\n" : ''),
+                    "$label: caller handler runs when installed");
+            } elsif ($fault eq 'encode') {
+                ok($wait >> 8, "$label: JSON encoding fails in the writer");
+                like($err, qr/encountered .* (?:convert_blessed|references)/, "$label: JSON diagnostic preserved");
+            } else {
+                my $operation = $fault eq 'child-status' ? 'sync' : $fault;
+                my $diagnostic = $fault eq 'rename'
+                    ? $writer eq 'state' ? "Cannot publish $destination: Is a directory" : 'Cannot publish target ownership record'
+                    : $writer eq 'state' ? "Cannot $operation $dir/$prefix." : "Cannot $operation target ownership record";
+                my %exit = (rename => 21, 'child-status' => 19);
+                is($wait, ($exit{$fault} // 5) << 8, "$label: original exit status");
+                like($err, qr/\Aenvmaker: \Q$diagnostic\E/, "$label: original diagnostic");
+            }
+
+            opendir my $stage, $dir or die $!;
+            is_deeply([grep { /^\Q$prefix\E\./ && $_ ne $basename } readdir $stage],
+                ["$prefix.sentinel"], "$label: only the unrelated staging name remains");
+            closedir $stage or die $!;
+            opendir my $tmp, $temporary_dir or die $!;
+            is_deeply([grep { !/^\.\.?$/ } readdir $tmp], ['sentinel'], "$label: TMPDIR has no leftovers");
+            closedir $tmp or die $!;
+            is(read_file($sentinel), "unrelated staging name\n", "$label: staging sentinel unchanged");
+            is(read_file("$temporary_dir/sentinel"), "unrelated temporary file\n", "$label: TMPDIR sentinel unchanged");
+            if ($fault eq 'rename') {
+                ok(-d $destination, "$label: rename obstruction survives");
+            } elsif ($fault eq 'handler' || $fault eq 'ignore') {
+                is(read_file($destination), "{\"sample\":1}\n", "$label: successful publication");
+            } else {
+                ok(!-e $destination && !-l $destination, "$label: no destination published");
+            }
+        }
+    }
+};
 
 sub boundary_pipes {
     my ($f) = @_;
@@ -395,7 +476,7 @@ case_test 'Stow home link text under local state covers apply inspection writers
             is(readlink("$f->{home}/$target"), $expected, 'actual Stow uses target-root-relative text');
             is(receipt($f)->{links}{$target}, $expected, 'receipt matches actual Stow literal text');
         }
-        my ($listed, $json) = run($f, 'bash', "$repo/envmaker.sh", 'ls');
+        my ($listed, $json) = run($f, 'bash', "$repo/envmaker.sh", '--json', 'ls');
         ok($listed && !(grep { !$_->{owned} } @{JSON::PP->new->utf8->decode($json)->{targets}}), 'ls owns all local targets');
         ok(apply_ok($f)->{noop}, 'local-target no-op verifies ownership');
         my ($again) = driver($f, 'preview');
@@ -432,7 +513,7 @@ case_test 'direct and folded local migration recognizes Stow text with neighbori
             my ($migrated, undef, $diagnostic) = run($f, 'bash', "$repo/envmaker.sh", '--yes', 'migrate', '--from', 'generic');
             ok($migrated, 'direct/folded local migration succeeds') or diag($diagnostic);
             is(read_file("$f->{home}/.local/bin/demo"), 'personal', 'migration installs higher local owner');
-            my ($listed, $json) = run($f, 'bash', "$repo/envmaker.sh", 'ls');
+            my ($listed, $json) = run($f, 'bash', "$repo/envmaker.sh", '--json', 'ls');
             ok($listed && !(grep { !$_->{owned} } @{JSON::PP->new->utf8->decode($json)->{targets}}), 'migration ls recognizes local links');
             is(read_file("$f->{generic}/common/pkg/.local/bin/demo"), 'generic', 'generic source unchanged');
             is(read_file("$f->{personal}/common/pkg/.local/bin/demo"), 'personal', 'personal source unchanged');
@@ -472,7 +553,7 @@ case_test 'migrate again after deletion and restoration of a legacy fold' => sub
         symlink($fold_text, $fold) or die $!;
         my ($second, undef, $second_err) = run($f, @envmaker, '--yes', 'migrate', '--from', 'generic');
         ok($second, 'migration succeeds after exact legacy fold restoration') or diag($second_err);
-        my ($listed, $out) = run($f, @envmaker, 'ls');
+        my ($listed, $out) = run($f, @envmaker, '--json', 'ls');
         my @targets = $listed ? @{JSON::PP->new->utf8->decode($out)->{targets}} : ();
         ok($listed && @targets == 1 && $targets[0]{owned}, 'ls records renewed ownership');
     }
@@ -529,6 +610,110 @@ case_test 'recover old shortest-path receipts after real Stow installed local ta
 };
 
 
+case_test 'target guard preserves control-state replacements' => sub {
+    for my $action (qw(claim publish remove-owner lock-before-owner lock-after-owner)) {
+        my $f = fixture();
+        local %ENV = %{$f->{env}};
+        my $guard = Envmaker::TargetGuard->new(mode => 'migrate-names', legacy_names => 1);
+        $guard->clear_owner_state;
+        my ($owner, $lock) = @{$guard}{qw(owner_path path)};
+        my $before = read_file($owner);
+        my @owner_stat = lstat $owner or die "$owner: $!";
+        my @lock_stat = lstat $lock or die "$lock: $!";
+        my $lock_bytes = read_file($lock) // '';
+        my $replace_lock = $action =~ /^lock-/;
+        my $path = $replace_lock ? $lock : $owner;
+        my $replacement = "$f->{base}/replacement";
+        my $replacement_bytes = $replace_lock ? "replacement lock\n" : "$before\n";
+        write_file($replacement, $replacement_bytes);
+        chmod 0600, $replacement or die "$replacement: $!";
+        my @replacement_stat = lstat $replacement or die "$replacement: $!";
+        my $replace = sub {
+            rename $path, "$replacement.displaced" or die "Displace $path: $!";
+            rename $replacement, $path or die "Install replacement at $path: $!";
+        };
+        my $operate = $action eq 'claim' ? sub { $_[0]->claim('fixture') }
+                    : $action eq 'publish' ? sub { $_[0]->published('fixture') }
+                    : sub { $_[0]->remove_for_migration };
+        my ($ok, $error);
+        {
+            my $snapshot_check = Envmaker::TargetGuard->can('require_file_snapshot');
+            my $lock_check = Envmaker::TargetGuard->can('_check_legacy_lock');
+            my $lock_checks = 0;
+            my $stop = $action eq 'lock-before-owner' ? 2 : 3;
+            local *Envmaker::TargetGuard::require_file_snapshot = sub {
+                $replace->() if !$replace_lock && $_[0] eq $owner;
+                return $snapshot_check->(@_) if $snapshot_check;
+            };
+            local *Envmaker::TargetGuard::_check_legacy_lock = sub {
+                $replace->() if $replace_lock && ++$lock_checks == $stop;
+                return $lock_check->(@_) if $lock_check;
+            };
+            $ok = eval { $operate->($guard); 1 };
+            $error = $@;
+        }
+        ok(!$ok, "$action refuses the replacement");
+        my $diagnostic = $replace_lock ? qr/Legacy target lock changed before removal/
+            : qr/ownership record changed before (?:publication|removal)/;
+        like($error, qr/$diagnostic: \Q$path\E; reconcile before retrying/, "$action identifies the changed path");
+
+        my @remaining = lstat $path;
+        is_deeply([@remaining ? @remaining[0, 1] : ()], [@replacement_stat[0, 1]],
+            "$action preserves the replacement inode");
+        is(-f $path ? read_file($path) : undef, $replacement_bytes, "$action preserves the replacement bytes");
+        if ($action eq 'lock-after-owner') {
+            ok(!-e $owner, "$action has already removed the verified ownership record");
+        } elsif ($replace_lock) {
+            my @current = lstat $owner;
+            is_deeply([@current ? @current[0, 1] : ()], [@owner_stat[0, 1]], "$action preserves the owner inode");
+            is(-f $owner ? read_file($owner) : undef, $before, "$action preserves the owner bytes");
+        } else {
+            my @current = lstat $lock;
+            is_deeply([@current ? @current[0, 1] : ()], [@lock_stat[0, 1]], "$action preserves the lock inode");
+            is(-f $lock ? (read_file($lock) // '') : undef, $lock_bytes, "$action preserves the lock bytes");
+        }
+
+        undef $guard;
+        if ($replace_lock && -f $lock) {
+            rename $lock, $replacement or die $!;
+            rename "$replacement.displaced", $lock or die $!;
+        }
+        my $retry = eval {
+            my $fresh = Envmaker::TargetGuard->new(mode => 'migrate-names', legacy_names => 1);
+            $operate->($fresh);
+            1;
+        };
+        ok($retry, "$action succeeds after reopening reconciled state") or diag($@);
+        if ($action eq 'claim' || $action eq 'publish') {
+            my $record = Envmaker::TargetGuard::read_json($owner) || {};
+            ok($record->{protected}, "$action retry publishes protection");
+            is($record->{intent}, $action eq 'claim' ? 'fixture' : undef, "$action retry publishes its intent");
+        } else {
+            ok(!-e $owner && !-e $lock, "$action retry removes the verified legacy metadata");
+        }
+    }
+};
+
+case_test 'finish preserves a guarded child ownership publication' => sub {
+    my $f = fixture();
+    local %ENV = %{$f->{env}};
+    my $parent = Envmaker::TargetGuard->new(mode => 'legacy');
+    write_file("$f->{generic}/common/pkg/.setting", 'child');
+    my $pid = fork();
+    defined $pid or die "fork: $!";
+    if (!$pid) {
+        $ENV{DFT_GUARD_FD} = $parent->inherited_fd;
+        open STDOUT, '>', "$f->{base}/child.json" or POSIX::_exit(126);
+        exec($perl, "$repo/tests/overlay_state_driver.pl", 'apply') or POSIX::_exit(127);
+    }
+    is(waitpid($pid, 0), $pid, 'guarded child exited');
+    is($?, 0, 'guarded child applied its generation');
+    $parent->finish;
+    my $record = Envmaker::TargetGuard::read_json("$f->{home}/.envmaker-owner.json");
+    is($record->{owner_state}, $f->{state}, 'child state survived the parent finish');
+    ok($record->{protected} && !defined($record->{holder}), 'child protection survives with holder cleared');
+};
+
 case_test 'real generations, live edits, no-op, inheritance and deletion without sources' => sub {
     my $f = fixture();
     write_file("$f->{generic}/common/lower/.setting", 'lower');
@@ -563,7 +748,7 @@ case_test 'filesystem UUID distinguishes a reboot from a replaced device' => sub
     my $target = '.config/settings/example';
     write_file("$f->{generic}/common/pkg/$target", 'source');
     apply_ok($f);
-    my ($planned, $plan_json, $plan_error) = run($f, 'bash', "$repo/envmaker.sh", 'plan');
+    my ($planned, $plan_json, $plan_error) = run($f, 'bash', "$repo/envmaker.sh", '--json', 'plan');
     ok($planned, 'stack plan available for restow') or diag($plan_error);
     my $plan = Envmaker::TargetGuard::json()->decode($plan_json);
     my $prior = receipt($f);
@@ -610,6 +795,13 @@ case_test 'legacy rebinding requires the verified UUID and all recorded links' =
     my $uuid = '00000000-0000-4000-8000-000000000001';
     my $boot = '00000000-0000-4000-8000-000000000002';
     my $prior = receipt($f);
+    my @cli = ('bash', "$repo/envmaker.sh");
+    my ($text_ok, $text, $text_error) = run($f, @cli, '--dry-run', 'recover', 'rebind-device', $old_device, $uuid);
+    ok($text_ok, 'public rebind preview succeeds on a current receipt') or diag($text_error);
+    like($text, qr/^Would rebind 0 recorded path/, 'rebind preview defaults to text');
+    my ($json_ok, $json, $json_error) = run($f, @cli, '--json', 'recover', 'rebind-device', $old_device, $uuid);
+    ok($json_ok && JSON::PP->new->utf8->decode($json)->{rebound} == 0,
+        'public rebind no-op returns one JSON result') or diag($json_error, $json);
     delete $prior->{ancestors_filesystem};
     for my $identity (values %{$prior->{ancestors}}) { $identity =~ s/^\d+:/$old_device:/; }
     Envmaker::OverlayState::write_json("$f->{state}/applied.json", $prior);
@@ -1146,6 +1338,12 @@ case_test 'migration preserves Git worktrees and structural refusal has a deleti
     ok(!$failed, 'migration interrupted after actual Stow');
     rename $missing->{generic}, "$missing->{generic}-gone" or die $!;
     rename $missing->{personal}, "$missing->{personal}-gone" or die $!;
+    my ($inspected, $summary, $inspection_error) = run($missing, 'bash', "$repo/envmaker.sh", 'recover', 'inspect');
+    ok($inspected, 'pending operation can be inspected with absent source trees') or diag($inspection_error);
+    like($summary, qr/^Pending operation .*\n.*\nPhase: /, 'pending recovery displays its recorded phase');
+    my $inspection = recover_ok($missing, 'inspect');
+    is(JSON::PP->new->utf8->decode($inspection)->{phase}, 'stow-complete',
+        'JSON inspection returns the recorded phase with absent source trees');
     recover_ok($missing, 'restore');
     is(readlink("$missing->{home}/.tool"), $fold_text, 'migration restores exact folded link with absent source trees');
 };
@@ -1166,25 +1364,30 @@ case_test 'public stack apply migration inspection deletion and utility destinat
             ok($ok, 'direct links for public migration');
         }
         my @action = $first eq 'migrate' ? ('migrate', '--from', 'generic') : ('execstow', $first);
-        my ($preview, $out, $err) = run($f, 'bash', "$repo/envmaker.sh", '--yes', '--dry-run', @action);
+        my ($preview, $out, $err) = run($f, 'bash', "$repo/envmaker.sh", '--json', '--yes', '--dry-run', @action);
         ok($preview, 'public operation preview') or diag($err, $out);
         my $report = eval { JSON::PP->new->utf8->decode($out) };
         ok($report && !$report->{stow_simulation}, 'preview JSON and explicit simulation boundary');
         is_deeply([map { $_->{target} } @{$report->{plan}{targets} || []}], ['.setting'],
             "public $first preview excludes the Git-ignored file");
         ok(!-e $f->{state} && !-e "$f->{home}/.envmaker-lock", 'public preview leaves metadata absent');
-        my ($applied, $json, $error) = run($f, 'bash', "$repo/envmaker.sh", '--verbose', '--yes', @action);
-        ok($applied, "public $first succeeds") or diag($error, $json);
+        my ($applied, $summary, $error) = run($f, 'bash', "$repo/envmaker.sh", '--verbose', '--yes', @action);
+        ok($applied, "public $first succeeds") or diag($error, $summary);
+        like($summary, qr/^(Applied overlay generation|Migrated links to overlay generation) /,
+            "public $first defaults to a text outcome");
         like($error, qr/Stow transition:/, 'verbose mode reports controlled transition commands on stderr');
         is(read_file("$f->{home}/.setting"), 'personal', 'public frontend selects priority winner');
         ok(!-l "$f->{home}/artifact.pyc" && !-e "$f->{home}/artifact.pyc",
             "public $first leaves the Git-ignored file out of HOME");
-        my ($noop, $noop_json) = run($f, 'bash', "$repo/envmaker.sh", 'execstow', 'restow');
+        my ($noop, $noop_json) = run($f, 'bash', "$repo/envmaker.sh", '--json', 'execstow', 'restow');
         ok($noop && JSON::PP->new->utf8->decode($noop_json)->{noop}, 'public restow reconciles without confirmation and detects no-op');
         rename $f->{generic}, "$f->{generic}-gone" or die $!;
         rename $f->{personal}, "$f->{personal}-gone" or die $!;
-        my ($listed, $listing) = run($f, 'bash', "$repo/envmaker.sh", 'ls');
+        my ($listed, $listing) = run($f, 'bash', "$repo/envmaker.sh", '--json', 'ls');
         ok($listed && JSON::PP->new->utf8->decode($listing)->{targets}[0]{owned}, 'public ls reports generation with absent source roots');
+        my ($text_listed, $inventory) = run($f, 'bash', "$repo/envmaker.sh", 'ls');
+        ok($text_listed && $inventory =~ /"\.setting" <- personal .*\(owned\)/,
+            'default text inspection uses the recorded owner with absent source roots');
         my @delete = $first eq 'restow' ? ('del') : ('execstow', 'delete');
         my ($preview_delete) = run($f, 'bash', "$repo/envmaker.sh", '--yes', '--dry-run', @delete);
         ok($preview_delete && -l "$f->{home}/.setting", 'public source-independent delete preview');
@@ -1286,16 +1489,16 @@ case_test 'restow reconciles newly Git-ignored targets from the same plan' => su
     my $old = receipt($f)->{generation};
 
     write_file("$source/.gitignore", "__pycache__/\n");
-    my ($planned, $json, $plan_error) = run($f, @cli, 'plan');
+    my ($planned, $json, $plan_error) = run($f, @cli, '--json', 'plan');
     ok($planned, 'plan succeeds with active Git ignores') or return diag($plan_error);
     my $plan = JSON::PP->new->utf8->decode($json);
     is_deeply([map { [$_->{target}, $_->{owner}{source_id}] } @{$plan->{targets}}],
         [[$shared, 'generic'], [$tracked, 'personal']], 'plan drops one target and falls back on the other');
-    my ($explained, $explanation, $explain_error) = run($f, @cli, 'explain', $shared);
+    my ($explained, $explanation, $explain_error) = run($f, @cli, '--json', 'explain', $shared);
     ok($explained, 'explain succeeds') or return diag($explain_error);
     is(JSON::PP->new->utf8->decode($explanation)->{owner}{source_id}, 'generic', 'explain selects the lower owner');
 
-    my ($preview, $preview_json, $preview_error) = run($f, @cli, '--dry-run', 'execstow', 'restow');
+    my ($preview, $preview_json, $preview_error) = run($f, @cli, '--json', '--dry-run', 'execstow', 'restow');
     ok($preview, 'restow preview succeeds') or return diag($preview_error);
     is_deeply(JSON::PP->new->utf8->decode($preview_json)->{plan}{targets}, $plan->{targets}, 'preview agrees with plan');
     is(receipt($f)->{generation}, $old, 'preview preserves applied generation');
